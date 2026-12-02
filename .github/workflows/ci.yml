@@ -25,6 +25,8 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
+      - name: Install workspace extraction runtime
+        run: sudo apt-get update && sudo apt-get install -y python3 libarchive-tools
       - name: Install dependencies
         run: npm ci
       - name: Run tests
