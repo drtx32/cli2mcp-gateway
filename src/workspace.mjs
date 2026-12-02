@@ -1,9 +1,9 @@
-// workspace.mjs — managed single-root read-only workspace runtime.
+// workspace.mjs — managed single-root workspace runtime.
 //
 // The gateway exposes a synthetic `<cli>_workspace` tool when a service has
 // `workspace.path` configured (normal mode + workspace) or when the mode
 // explicitly requires it (triple mode). From the agent's side, the workspace
-// behaves like a small read-only filesystem: dir, list, stat, read. From the
+// exposes dir, list, stat, read and (when allowed) archive extraction. From the
 // gateway's side, it's strict: every target is canonicalised against the
 // configured workspace root, every escape attempt (../, symlink, absolute)
 // is rejected before any read happens, and the configured byte / file /
@@ -11,8 +11,8 @@
 //
 // Design constraints (per ELI-398):
 //   - One workspace per service. No allowed_roots arrays.
-//   - Workspace is read-only from the agent/gateway. No write / delete / move
-//     / copy / execute support.
+//   - General write / delete / move / copy / execute are not exposed.
+//     Extraction must be explicitly enabled for a service.
 //   - Workspace never fetches URLs. If an underlying CLI returns a URL, we
 //     surface it as text — we never mirror it locally.
 //   - Relative `workspace.path` resolves against the box.yaml directory, NOT
@@ -41,6 +41,7 @@ import {
 } from "node:fs";
 import { stat, readdir, rm } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { EXTRACT_MARKER, extractArchive, isExtractInternal, pruneExtractedDirectories } from "./workspace-extract.mjs";
 
 const DEFAULT_MAX_TOTAL_BYTES = 1_073_741_824;   // 1 GiB
 const DEFAULT_MAX_FILE_BYTES = 33_554_432;       // 32 MiB
@@ -151,6 +152,7 @@ function buildRuntime(root, cfg, toolMode) {
     root,
     followSymlinks: cfg.follow_symlinks === true,
     allowHidden: cfg.allow_hidden_files === true,
+    allowExtract: cfg.allow_extract === true,
     maxTotalBytes: numOrPos(cfg.max_total_bytes, DEFAULT_MAX_TOTAL_BYTES),
     maxFileBytes: numOrPos(cfg.max_file_bytes, DEFAULT_MAX_FILE_BYTES),
     maxFiles: numOrPos(cfg.max_files, DEFAULT_MAX_FILES),
@@ -225,6 +227,7 @@ export function canonicaliseInsideRoot(target, runtime) {
   // every other variant (encoded, joined, symlinked, etc.).
   const parts = target.split(/[\\/]+/).filter(Boolean);
   for (const part of parts) {
+    if (isExtractInternal(part)) throw new Error("workspace: extraction internals are not accessible");
     if (part === "..") {
       throw new Error(`workspace: path "${target}" escapes workspace root`);
     }
@@ -292,6 +295,9 @@ export function canonicaliseInsideRoot(target, runtime) {
   // operator explicitly opts in via `allow_hidden_files: true`. The check
   // applies per-component on the relative path so `./.ssh/id_rsa` is hidden
   // even if the workspace root isn't.
+  if (relative(runtime.root, canonical).split(sep).some(isExtractInternal)) {
+    throw new Error("workspace: extraction internals are not accessible");
+  }
   if (!runtime.allowHidden) {
     const rel = relative(runtime.root, canonical);
     const relParts = rel.split(sep).filter(Boolean);
@@ -334,6 +340,7 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
   // followed into the budget — a symlink to a 1GB file shouldn't push us
   // over quota, and we don't have a sane way to delete the target anyway.
   const all = [];
+  const extracted = [];
   const stack = ["."];
   while (stack.length > 0) {
     const rel = stack.pop();
@@ -351,6 +358,10 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
       );
     }
     for (const ent of ents) {
+      if (isExtractInternal(ent.name)) {
+        if (rel !== "." && ent.name === EXTRACT_MARKER && ent.isFile()) extracted.push(abs);
+        continue;
+      }
       // Visibility policy (allow_hidden_files) only affects what the agent
       // sees via list/read/stat — NOT what counts against disk quota. A
       // downstream CLI filling the disk through `.cache/artifact` would
@@ -464,6 +475,9 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
       } catch {}
     }
   }
+  if (runtime.ttlSeconds > 0) {
+    await pruneExtractedDirectories(runtime.root, extracted, now - runtime.ttlSeconds * 1000);
+  }
   return { deleted, bytesReclaimed, permissionErrors: [] };
 }
 
@@ -498,6 +512,7 @@ export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstat
       );
     }
     for (const ent of ents) {
+      if (isExtractInternal(ent.name)) continue;
       const childAbs = `${abs}${sep}${ent.name}`;
       // A vanished entry between readdir and lstat cannot consume quota
       // (the downstream CLI produced/rotated output mid-walk), so we skip
@@ -591,6 +606,7 @@ function walk(absDir, relPrefix, out, limit, recursive, runtime) {
   for (const dirent of dirents) {
     if (out.length >= limit) break;
     const name = dirent.name;
+    if (isExtractInternal(name)) continue;
     if (!runtime.allowHidden && name.startsWith(".")) continue;
     const abs = `${absDir}${sep}${name}`;
     const rel = relPrefix ? `${relPrefix}${sep}${name}` : name;
@@ -601,7 +617,7 @@ function walk(absDir, relPrefix, out, limit, recursive, runtime) {
       if (recursive && runtime.followSymlinks) {
         let real;
         try { real = realpathSync(abs); } catch { continue; }
-        if (!isInside(real, runtime.root)) continue;
+        if (!isInside(real, runtime.root) || relative(runtime.root, real).split(sep).some(isExtractInternal)) continue;
         if (!runtime.allowHidden) {
           const realParts = real.split(sep).slice(runtime.root.split(sep).length);
           if (realParts.some(p => p.startsWith("."))) continue;
@@ -772,14 +788,14 @@ function looksLikeUtf8(bytes) {
  * one tool covers all four operations. Naming and description are designed
  * to match the existing `<cli>_help` / `<cli>_run` synthetic-tool style.
  */
-export function workspaceToolSpec(toolName) {
+export function workspaceToolSpec(toolName, allowExtract = false) {
   if (typeof toolName !== "string" || !toolName.endsWith("_workspace")) {
     throw new Error("workspace tool name must use the <cli>_workspace namespace");
   }
   return {
     name: toolName,
     description:
-      `Gateway meta-tool: read-only access to the managed workspace for this service. Call \`${toolName}(subcommand=\"dir\")\` first when you need an output / save / download path — ` +
+      `Gateway meta-tool: ${allowExtract ? "limited" : "read-only"} access to the managed workspace for this service. Call \`${toolName}(subcommand=\"dir\")\` first when you need an output / save / download path — ` +
       "the gateway returns a canonical absolute path you can pass directly to " +
       "downstream CLI flags (e.g. `--output`, `-o`, `--save`). " +
       "Subcommands: dir (returns the canonical workspace root), " +
@@ -788,21 +804,25 @@ export function workspaceToolSpec(toolName) {
       "stat (metadata for one path — pass `path`), " +
       "read (read a single file — pass `path`). " +
       "Reads return UTF-8 text for text-like files and image content blocks for " +
-      "PNG / JPEG / GIF / WebP. Writes, copies, moves, and URL downloads are not available here.",
+      "PNG / JPEG / GIF / WebP. " +
+      (allowExtract ? "extract: unpack a supported archive into a new workspace directory; path and destination must both be relative. " : "") +
+      "General writes, copies, moves, execution, and URL downloads are not available here.",
     inputSchema: {
       type: "object",
       properties: {
         subcommand: {
           type: "string",
-          enum: ["dir", "list", "stat", "read"],
+          enum: ["dir", "list", "stat", "read", ...(allowExtract ? ["extract"] : [])],
           description: "Required: which workspace operation to run.",
         },
         path: {
           type: "string",
           description:
             "Workspace-relative or absolute path inside the workspace. " +
-            "Required for stat and read; optional for list (defaults to the root).",
+            "Required for stat and read; optional for list (defaults to the root)." +
+            (allowExtract ? " For extract, supply a relative archive path." : ""),
         },
+        ...(allowExtract ? { destination: { type: "string", description: "extract only: new, relative destination directory." } } : {}),
         recursive: {
           type: "boolean",
           description: "list only: descend into subdirectories. Default false.",
@@ -852,6 +872,13 @@ export async function callWorkspace(runtime, args, deps = {}) {
     case "list":  return await opList(runtime, args, deps);
     case "stat":  return await opStat(runtime, args, deps);
     case "read":  return await opRead(runtime, args, deps);
+    case "extract": return await extractArchive(runtime, args, async () => {
+      await enforceQuotas(runtime, deps);
+      // Use the remaining budget; do not evict live files to make room.
+      const usage = await quotaStats(runtime, deps);
+      if (usage.permissionErrors.length) throw new Error("workspace: cannot verify extraction quota");
+      return usage;
+    });
     default: throw new Error(`workspace: unknown subcommand "${sub}"`);
   }
 }
@@ -865,11 +892,12 @@ export async function callWorkspace(runtime, args, deps = {}) {
  * Describes the four ops, the security model, and the agent workflow. Mirrors
  * the inline style of the gateway's other help output.
  */
-export function workspaceHelpText(toolName = "<cli>_workspace") {
+export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = false) {
   return [
     "Managed workspace for this gateway service.",
     "",
-    "Read-only access to a single canonical absolute path. The gateway never",
+    allowExtract ? "Read operations plus archive extraction within one workspace." : "Read-only access to a single canonical absolute path.",
+    "The gateway never",
     "fetches URLs into this directory and never exposes write/delete/move/copy.",
     "",
     "When to use it:",
@@ -880,6 +908,10 @@ export function workspaceHelpText(toolName = "<cli>_workspace") {
     "    in the workspace.",
     "",
     "Subcommands:",
+    ...(allowExtract ? [
+      `  ${toolName}(subcommand="extract", path, destination) → { path, files, bytes }`,
+      "    Both paths are workspace-relative. Destination must not exist.",
+    ] : []),
     `  ${toolName}(subcommand="dir")                → { root: "<canonical absolute path>" }`,
     `  ${toolName}(subcommand="list", path?, recursive?) → { entries: [...], truncated, root }`,
     `  ${toolName}(subcommand="stat", path)         → { path, kind, size, mtime, ctime, mode }`,

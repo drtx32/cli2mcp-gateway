@@ -134,7 +134,7 @@ const ServiceBase = z.object({
   // Explicit tool_mode wins over the legacy `dual_tool_mode` flag when both
   // are set on the same service.
   tool_mode: z.enum(["normal", "dual", "triple"]).optional(),
-  // Single-root read-only managed workspace. When `path` is set, the gateway
+  // Single-root managed workspace (read-only unless extraction is enabled). When `path` is set, the gateway
   // exposes a synthetic `<cli>_workspace` tool with subcommands dir / list / stat /
   // read. The agent uses this to discover the canonical absolute workspace
   // path so downstream CLIs can be told where to save files — without those
@@ -152,6 +152,7 @@ const ServiceBase = z.object({
     cleanup_policy: z.enum(["oldest_first", "largest_first", "none"]).optional(),
     follow_symlinks: z.boolean().optional().default(false),
     allow_hidden_files: z.boolean().optional().default(false),
+    allow_extract: z.boolean().optional(),
   }).optional(),
 });
 

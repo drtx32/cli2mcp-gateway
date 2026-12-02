@@ -564,7 +564,7 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
       ? svc.command.replace(/^.*\//, "").replace(/[^A-Za-z0-9_-]/g, "_")
       : serviceName;
     const workspaceToolName = `${cliNamespace}_workspace`;
-    const workspaceTool = workspaceToolSpec(workspaceToolName);
+    const workspaceTool = workspaceToolSpec(workspaceToolName, workspaceRuntime.allowExtract);
     try {
       appendWorkspaceTool(perServiceTools[serviceName], workspaceTool, {
         toolMode: workspaceRuntime.toolMode,
@@ -624,9 +624,9 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       : (typeof callArgs.sub === "string" && callArgs.sub ? [callArgs.sub] : []);
     // Synthetic gateway-managed workspace help: when the agent asks for the
     // namespaced workspace tool, return our text instead of forwarding to an
-    // underlying CLI command. Workspace is read-only and lives in the gateway.
+    // underlying CLI command. Workspace operations run in the gateway.
     if (commandPath.length === 1 && commandPath[0] === perServiceWorkspaceToolName[dispatch.serviceName] && perServiceWorkspace[dispatch.serviceName]) {
-      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName]) }] };
+      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract) }] };
     }
     if (svc.adapter === "mcp-stdio" || svc.adapter === "mcp-http") {
       const commandPathText = commandPath.length > 0 ? ` ${commandPath.join(" ")}` : "";
@@ -671,7 +671,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       ];
       let text = lines.join("\n");
       const workspaceSection = (commandPath.length === 0 && perServiceWorkspace[dispatch.serviceName])
-        ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName])
+        ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract)
         : "";
       text += workspaceSection;
       if (text.length > serviceMaxBytes) {
@@ -708,7 +708,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       `Raw output from ${target}:`,
     ].join("\n");
     const workspaceSection = (commandPath.length === 0 && perServiceWorkspace[dispatch.serviceName])
-      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName])
+      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract)
       : "";
     return { content: [{ type: "text", text: `${header}\n\n${text}${workspaceSection}` }] };
   }
@@ -879,7 +879,7 @@ function createServer() {
             );
           }
           const result = await callWorkspace(runtime, callArgs);
-          // `dir` / `list` / `stat` return plain objects — wrap them in text
+          // `dir` / `list` / `stat` / `extract` return plain objects — wrap them in text
           // so the MCP response is well-formed. `read` returns a content array
           // directly.
           if (Array.isArray(result?.content)) {

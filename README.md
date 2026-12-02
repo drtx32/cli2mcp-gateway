@@ -398,8 +398,29 @@ read-only access to a single canonical absolute directory. Subcommands:
   for UTF-8 / JSON / markdown / etc., and a structured error for anything
   binary or oversized.
 
-The workspace is strictly read-only: no write / delete / move / copy /
-execute support, and the gateway never fetches URLs into the workspace.
+The workspace is read-only by default. It never exposes general write, delete,
+move, copy, command execution, or URL downloads.
+
+On Linux, set `workspace.allow_extract: true` to expose the optional
+`extract` operation. The gateway process needs Python 3.11+ and libarchive
+with ZIP, TAR, gzip, bzip2, xz and 7z support (on Ubuntu 24.04: `python3` and
+`libarchive13t64`). No external unpack command is run. Example:
+
+```json
+{"subcommand":"extract","path":"incoming/bundle.zip","destination":"review/bundle"}
+```
+
+Supported formats: ZIP, 7z, TAR, TAR+gzip (`.tar.gz`/`.tgz`),
+TAR+bzip2 (`.tar.bz2`/`.tbz2`), and TAR+xz (`.tar.xz`/`.txz`).
+Encrypted, split and self-extracting archives are unsupported. Nested archives
+are not unpacked recursively. Only relative paths are accepted for this
+operation; the destination parent must already exist. Extraction rejects
+links, path conflicts, and hidden entries when hidden files are disabled.
+It uses workspace quotas and publishes a new directory atomically without
+overwriting existing files. Outputs use the time of extraction for TTL;
+the next workspace operation cleans expired files and empty managed
+directories. The source archive retains its own TTL. Extraction does not
+extend the file types supported by `read`.
 `..`, absolute paths outside the configured root, symlinks that resolve
 outside the root, and hidden files (leading `.`) are all rejected with a
 clear actionable error before any read. `follow_symlinks` defaults to
@@ -620,7 +641,7 @@ cli2mcp-gateway/
 │   ├── server.mjs          # dual-transport entry + HTTP server
 │   ├── box-config.mjs      # YAML box loader + zod schema
 │   ├── tool-aggregator.mjs # per-service → flat tool list merger
-│   ├── workspace.mjs       # managed single-root read-only workspace runtime
+│   ├── workspace.mjs       # managed single-root workspace runtime
 │   ├── help-parser.js      # argparse-style --help → JSON Schema inference
 │   ├── service-env.mjs     # per-service env merging (strips task tokens)
 │   └── adapters/           # mcp-stdio / mcp-http upstream adapters
