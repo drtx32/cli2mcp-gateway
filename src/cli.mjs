@@ -1,4 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { instanceStderrFile, instanceStdoutFile } from "./runtime/paths.mjs";
 import { callRuntime } from "./runtime/client.mjs";
 
@@ -7,7 +9,14 @@ const command = args[0];
 
 function usage() {
   console.log(`Usage:
-  cli2mcp-gateway serve [--config FILE] [--http]
+  cli2mcp-gateway serve [--config-file FILE] [--http|--stdio]
+  cli2mcp-gateway config check|list --config-file FILE
+  cli2mcp-gateway box up --config-file FILE
+  cli2mcp-gateway box list
+  cli2mcp-gateway box logs NAME|ID [--tail N] [--follow]
+  cli2mcp-gateway box start|stop|restart NAME|ID
+
+Legacy aliases:
   cli2mcp-gateway list
   cli2mcp-gateway create --name NAME --config FILE [--start]
   cli2mcp-gateway get <id>
@@ -30,9 +39,22 @@ _run tool description and input schema for exact result/error semantics.
 The wrapped CLI's own --help continues to describe its commandPath/args only.`);
 }
 
-function option(name, fallback = undefined) {
-  const index = args.indexOf(name);
-  return index === -1 ? fallback : args[index + 1];
+function option(name, fallback = undefined, argv = args) {
+  const index = argv.indexOf(name);
+  return index === -1 ? fallback : argv[index + 1];
+}
+
+async function resolveBoxId(ref) {
+  const rows = await callRuntime("list", {});
+  const row = rows.find(box => box.id === ref) ?? rows.find(box => box.name === ref);
+  return required(row?.id, "instance not found: " + ref);
+}
+
+async function showLogs(id, argv) {
+  const count = Number(option("--tail", "100", argv));
+  if (!Number.isInteger(count) || count < 1) throw new Error("--tail must be a positive integer");
+  console.log(renderLogs(id, count));
+  if (argv.includes("--follow")) await followLogs(id, count);
 }
 
 function required(value, message) {
@@ -79,7 +101,40 @@ async function run() {
     return;
   }
 
-  // Keep the existing serve entrypoint and argument parser intact.
+  if (command === "config") {
+    const subcommand = args[1];
+    const rest = subcommand?.startsWith("-") ? args.slice(1) : args.slice(2);
+    inspectConfig(subcommand, parseGatewayOptions(rest, ["config-file", "config", "env-dir"]));
+    return;
+  }
+  if (command === "box") {
+    const [subcommand, ref, ...rest] = args.slice(1);
+    if (!subcommand || subcommand === "--help" || subcommand === "-h") {
+      console.log("Usage: cli2mcp-gateway box up --config-file FILE | list | logs NAME|ID | start|stop|restart NAME|ID");
+      return;
+    }
+    if (subcommand === "up") {
+      const opts = parseGatewayOptions(args.slice(2), ["config-file", "config"]);
+      if (opts.help) { console.log("Usage: cli2mcp-gateway box up --config-file FILE"); return; }
+      const configPath = resolve(required(opts.configPath, "--config-file is required"));
+      print(await callRuntime("up", { configPath }));
+      return;
+    }
+    if (subcommand === "list") {
+      if (ref) throw new Error("box list takes no arguments");
+      print(await callRuntime("list", {}));
+      return;
+    }
+    if (!["logs", "start", "stop", "restart"].includes(subcommand)) throw new Error("unknown box subcommand: " + subcommand);
+    const id = await resolveBoxId(required(ref, `box ${subcommand} requires NAME or ID`));
+    if (subcommand === "logs") await showLogs(id, rest);
+    else {
+      if (rest.length) throw new Error("unexpected arguments to box " + subcommand);
+      print(await callRuntime(subcommand, { id }));
+    }
+    return;
+  }
+  // Keep the installed launcher and direct server entry on the same parser.
   if (command === "serve") {
     await import("./server.mjs");
     return;
@@ -128,10 +183,7 @@ async function run() {
   }
   if (command === "logs") {
     const id = required(args[1], "logs requires <id>");
-    const count = Number(option("--tail", "100"));
-    if (!Number.isInteger(count) || count < 1) throw new Error("--tail must be a positive integer");
-    console.log(renderLogs(id, count));
-    if (args.includes("--follow")) await followLogs(id, count);
+    await showLogs(id, args);
     return;
   }
   throw new Error(`unknown command: ${command}`);

@@ -31,7 +31,8 @@ import {
 import { execa } from "execa";
 import { adaptCliResponse } from "./response-adapter.mjs";
 import { discoverTools, buildArgv, captureHelp, parseSubcommandNames } from "./help-parser.js";
-import { loadBoxConfig, legacyEnvConfig, configSummary } from "./box-config.mjs";
+import { loadBoxConfig, legacyEnvConfig } from "./box-config.mjs";
+import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { aggregateTools, buildDispatchTable, pickUpstreamToolMeta, resolveToolCall } from "./tool-aggregator.mjs";
 import { discoverStdioMcp, isStdioMcp } from "./adapters/mcp-stdio.mjs";
 import { discoverHttpMcp } from "./adapters/mcp-http.mjs";
@@ -186,38 +187,13 @@ remains supported when --config is omitted.
 }
 
 if (subcmd === "config") {
-  // Subcommand: config check / config list. Always exits; never starts a server.
-  const subsub = argv[1];
-  const configFlagIdx = argv.indexOf("--config");
-  if (configFlagIdx === -1 || !argv[configFlagIdx + 1]) {
-    console.error("config subcommand requires --config <path>");
+  try {
+    inspectConfig(argv[1], parseGatewayOptions(argv.slice(2), ["config-file", "config", "env-dir"]));
+  } catch (error) {
+    console.error(error.message);
     process.exit(1);
   }
-  const configPath = argv[configFlagIdx + 1];
-  let box;
-  try {
-    box = loadBoxConfig(configPath, { envDir: argv[argv.indexOf("--env-dir") + 1] || undefined });
-  } catch (err) {
-    console.error(String(err.message || err));
-    process.exit(2);
-  }
-  if (subsub === "check") {
-    console.log(`ok: ${Object.keys(box.config.services).length} services, ${box.config.transport.type} transport`);
-    console.log(configSummary(box));
-    process.exit(0);
-  }
-  if (subsub === "list") {
-    for (const [name, svc] of Object.entries(box.config.services)) {
-      console.log(`service: ${name}`);
-      console.log(`  adapter:  ${svc.adapter}`);
-      if (svc.adapter === "cli") console.log(`  command:  ${svc.command}`);
-      if (svc.adapter === "mcp-http") console.log(`  url:      ${svc.url}`);
-      if (svc.adapter === "openapi") console.log(`  base_url: ${svc.base_url}`);
-    }
-    process.exit(0);
-  }
-  console.error(`unknown config subcommand: ${subsub}`);
-  process.exit(1);
+  process.exit(0);
 }
 
 if (subcmd !== "serve") {
@@ -225,27 +201,14 @@ if (subcmd !== "serve") {
   process.exit(1);
 }
 
-// ---- --config / legacy branch ----
-// If --config is given, load multi-service box config. Otherwise derive
-// a single-service box from legacy env vars (CLI_COMMAND / CLI_CWD / ...).
-const argvSet = new Set(argv);
-let box;
-{
-  const configFlagIdx = argv.indexOf("--config");
-  if (configFlagIdx !== -1) {
-    const configPath = argv[configFlagIdx + 1];
-    if (!configPath) {
-      console.error("--config requires a path argument");
-      process.exit(1);
-    }
-    const envDirIdx = argv.indexOf("--env-dir");
-    box = loadBoxConfig(configPath, {
-      envDir: envDirIdx !== -1 ? argv[envDirIdx + 1] : undefined,
-    });
-  } else {
-    box = { path: null, config: legacyEnvConfig() };
-  }
+const launch = parseGatewayOptions(argv.slice(1), ["config-file", "config", "env-dir", "http", "stdio"]);
+if (launch.help) {
+  console.log("Usage: cli2mcp-gateway serve [--config-file FILE] [--http|--stdio] [--env-dir DIR]");
+  process.exit(0);
 }
+const box = launch.configPath
+  ? loadBoxConfig(launch.configPath, launch)
+  : { path: null, config: legacyEnvConfig() };
 
 // Legacy mode: skip the aggregator. The aggregator would otherwise prefix
 // every tool name with the service name (e.g. `multica__multica_run`),
@@ -255,13 +218,7 @@ let box;
 // explicitly opts into namespacing by configuring `naming.separator`.
 const usingLegacy = box.path === null;
 
-const wantHttp = argv.includes("--http") || box.config.transport.type === "http" || box.config.transport.type === "sse";
-const wantStdio = argv.includes("--stdio") || box.config.transport.type === "stdio";
-// 不允许同时开两种 transport
-if (argv.includes("--http") && argv.includes("--stdio")) {
-  console.error("Cannot use both --http and --stdio at the same time");
-  process.exit(1);
-}
+const wantHttp = (launch.transportOverride ?? box.config.transport.type) !== "stdio";
 
 // Apply box config to env (HTTP transport / auth / rate / cors / ip / health).
 // We do this here (just after `let box = ...` and the transport validation)

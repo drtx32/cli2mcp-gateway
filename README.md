@@ -239,6 +239,27 @@ restarts; clients must complete authorization again after a restart.
 
 ## Multi-service `box.yaml` mode
 
+Use the same local YAML file for configuration checks and startup:
+
+```bash
+cli2mcp-gateway config check --config-file ./box.yaml
+cli2mcp-gateway serve --config-file ./box.yaml    # foreground; transport from YAML
+cli2mcp-gateway box up --config-file ./box.yaml   # background; HTTP/SSE only
+cli2mcp-gateway box list
+cli2mcp-gateway box logs my-box
+```
+
+Use foreground or background, not both on the same port. `config check` loads
+and validates YAML without starting a gateway or connecting to upstreams.
+`box up` takes the instance name from the YAML and reuses a running instance
+with the same name and config path; it does not hot-reload it. An existing name
+bound to another file is rejected. Use the explicit legacy `update` command
+for a new file or `box restart NAME` to reload the same file. The legacy
+`--config` spelling, flat management commands, and env-only startup remain
+supported. An older running daemon needs a planned upgrade before it can
+handle `box up`; the new CLI does not stop it automatically.
+
+
 For multiple upstreams, use a `box.yaml` file. The gateway supports these
 inbound adapters:
 

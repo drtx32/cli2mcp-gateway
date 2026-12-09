@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { resolve } from "node:path";
 
 import { loadBoxConfig, configSummary } from "../box-config.mjs";
 import { RUNTIME_LOG, RUNTIME_PID, ensureRuntimeDirs } from "./paths.mjs";
@@ -64,6 +65,20 @@ async function invoke(method, params = {}) {
       return refreshInstances();
     case "get":
       return getDetailedInstance(params.id);
+    case "up": {
+      if (!params.configPath) throw new Error("configPath is required");
+      const configPath = resolve(params.configPath);
+      const { config } = loadBoxConfig(configPath);
+      if (config.transport.type === "stdio") {
+        throw new Error("runtime-managed instances require an http or sse transport");
+      }
+      const existing = (await refreshInstances()).find(item => item.name === config.name);
+      if (existing && existing.configPath !== configPath) {
+        throw new Error("box name already belongs to a different configuration; use update explicitly");
+      }
+      if (existing?.status === "running" && existing.pid) return existing;
+      return startInstance((existing ?? createInstance({ name: config.name, configPath })).id);
+    }
     case "create": {
       if (!params.name || !params.configPath) throw new Error("name and configPath are required");
       const loaded = loadBoxConfig(params.configPath);
