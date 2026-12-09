@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -114,6 +114,58 @@ test("one file: legacy foreground and public box up preserve MCP and reuse an in
     await run("box", "stop", "test-box");
   } finally {
     await stop(foreground);
+    const daemon = Number(await readFile(join(state, "runtime.pid"), "utf8").catch(() => ""));
+    if (daemon > 1) {
+      try { process.kill(daemon, "SIGTERM"); } catch {}
+      if (process.platform !== "win32") for (let i = 0; i < 55; i++) {
+        try { process.kill(daemon, 0); } catch { break; }
+        await new Promise(ok => setTimeout(ok, 100));
+      }
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("box up does not duplicate a legacy instance registered under another name", { timeout: 45000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-cli-legacy-box-"));
+  const state = join(dir, "state");
+  const box = join(dir, "box.yaml");
+  const alias = join(dir, "alias.yaml");
+  const gatewayPort = await freePort();
+  let runtimePort = await freePort();
+  while (runtimePort === gatewayPort) runtimePort = await freePort();
+  const env = { ...process.env, CLI2MCP_RUNTIME_HOME: state, CLI2MCP_RUNTIME_PORT: String(runtimePort) };
+  const run = (...args) => exec(process.execPath, [launcher, ...args], { cwd: dir, env, timeout: 20000 });
+  const runJson = async (...args) => JSON.parse((await run(...args)).stdout);
+  try {
+    await writeFile(box, YAML.stringify({
+      name: "file-box",
+      transport: { type: "http", host: "127.0.0.1", port: gatewayPort },
+      auth: { mode: "bearer", token },
+      services: { fixture: { adapter: "mcp-stdio", command: process.execPath, args: [fixture] } },
+    }));
+    if (process.platform !== "win32") await symlink(box, alias);
+    const legacy = await runJson("create", "--name", "legacy-box", "--config", box, "--start");
+    assert.equal(legacy.status, "running");
+    const result = await run("box", "up", "--config-file", box).then(
+      ({stdout}) => ({stdout}), ({stderr, code}) => ({stderr, code}),
+    );
+    const boxes = await runJson("box", "list");
+    assert.deepEqual(boxes.map(({id, name, pid}) => ({id, name, pid})),
+      [{id: legacy.id, name: "legacy-box", pid: legacy.pid}]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /already registered as "legacy-box"/);
+    assert.ok(result.stderr.includes("cli2mcp-gateway rename " + legacy.id + " <YAML name>"));
+    if (process.platform !== "win32") {
+      await assert.rejects(run("box", "up", "--config-file", alias), /already registered as "legacy-box"/);
+    }
+    await run("rename", legacy.id, "file-box");
+    const adopted = await runJson("box", "up", "--config-file", box);
+    assert.equal(adopted.id, legacy.id);
+    assert.equal(adopted.pid, legacy.pid);
+    assert.equal((await runJson("box", "list")).length, 1);
+    await run("box", "stop", "file-box");
+  } finally {
     const daemon = Number(await readFile(join(state, "runtime.pid"), "utf8").catch(() => ""));
     if (daemon > 1) {
       try { process.kill(daemon, "SIGTERM"); } catch {}

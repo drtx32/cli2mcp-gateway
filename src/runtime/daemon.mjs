@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
 
@@ -32,6 +32,11 @@ function exclusive(fn) {
   const result = operationTail.then(fn);
   operationTail = result.catch(() => {});
   return result;
+}
+
+function configFileIdentity(path) {
+  try { return realpathSync.native(path); }
+  catch { return resolve(path); }
 }
 
 function getDetailedInstance(id) {
@@ -72,11 +77,25 @@ async function invoke(method, params = {}) {
       if (config.transport.type === "stdio") {
         throw new Error("runtime-managed instances require an http or sse transport");
       }
-      const existing = (await refreshInstances()).find(item => item.name === config.name);
-      if (existing && existing.configPath !== configPath) {
+      const registered = listInstances();
+      const existing = registered.find(item => item.name === config.name);
+      const identity = configFileIdentity(configPath);
+      const sameFile = registered.filter(item => configFileIdentity(item.configPath) === identity);
+      if (existing && !sameFile.some(item => item.id === existing.id)) {
         throw new Error("box name already belongs to a different configuration; use update explicitly");
       }
-      if (existing?.status === "running" && existing.pid) return existing;
+      if (sameFile.length > 1) {
+        throw new Error("configuration is registered to multiple boxes; use box list to resolve the duplicate registrations explicitly");
+      }
+      const legacy = sameFile[0];
+      if (legacy && !existing) {
+        throw new Error(
+          `configuration is already registered as ${JSON.stringify(legacy.name)}; ` +
+          `use that box name, or run cli2mcp-gateway rename ${legacy.id} <YAML name> before box up`,
+        );
+      }
+      const current = existing && (await refreshInstances()).find(item => item.id === existing.id);
+      if (current?.status === "running" && current.pid) return current;
       return startInstance((existing ?? createInstance({ name: config.name, configPath })).id);
     }
     case "create": {

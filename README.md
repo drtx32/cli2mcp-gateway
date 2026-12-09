@@ -253,7 +253,11 @@ Use foreground or background, not both on the same port. `config check` loads
 and validates YAML without starting a gateway or connecting to upstreams.
 `box up` takes the instance name from the YAML and reuses a running instance
 with the same name and config path; it does not hot-reload it. An existing name
-bound to another file is rejected. Use the explicit legacy `update` command
+bound to another file is rejected. If an older `create --name` registered
+the same file under a different name, `box up` reports a conflict without
+starting or registering another box. Keep using the existing name, or run
+`cli2mcp-gateway rename ID NEW_NAME` with the YAML name before retrying.
+Use the explicit legacy `update` command
 for a new file or `box restart NAME` to reload the same file. The legacy
 `--config` spelling, flat management commands, and env-only startup remain
 supported. An older running daemon needs a planned upgrade before it can
