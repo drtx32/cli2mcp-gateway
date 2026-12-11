@@ -368,7 +368,13 @@ export function loadBoxConfig(configPath, opts = {}) {
 
   // 1. Read YAML.
   const rawText = readFileSync(configPath, "utf8");
-  const parsed = YAML.parse(rawText);
+  let parsed;
+  try {
+    parsed = YAML.parse(rawText);
+  } catch (error) {
+    const line = error.linePos?.[0]?.line;
+    throw new Error(`box-config: ${configPath} invalid YAML${line ? ` at line ${line}` : ""}`);
+  }
   if (!parsed || typeof parsed !== "object") {
     throw new Error(`box-config: ${configPath} did not parse to an object`);
   }
@@ -424,7 +430,7 @@ export function loadBoxConfig(configPath, opts = {}) {
 }
 
 // ---------- CLI subcommands for inspection ----------
-export function configSummary(box) {
+export function configSummary(box, { showServiceTargets = true } = {}) {
   const c = box.config;
   const lines = [
     `name:        ${c.name}`,
@@ -434,9 +440,9 @@ export function configSummary(box) {
   ];
   for (const [name, svc] of Object.entries(c.services)) {
     let detail = svc.adapter;
-    if (svc.adapter === "cli") detail += ` (${svc.command})`;
-    if (svc.adapter === "mcp-http") detail += ` (${svc.url})`;
-    if (svc.adapter === "openapi") detail += ` (${svc.base_url})`;
+    if (showServiceTargets && svc.adapter === "cli") detail += ` (${svc.command})`;
+    if (showServiceTargets && svc.adapter === "mcp-http") detail += ` (${svc.url})`;
+    if (showServiceTargets && svc.adapter === "openapi") detail += ` (${svc.base_url})`;
     const mode = svc.tool_mode
       ?? (svc.dual_tool_mode === true ? "dual" : "normal");
     detail += ` [tool_mode=${mode}]`;

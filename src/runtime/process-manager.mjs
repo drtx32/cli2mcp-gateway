@@ -192,7 +192,7 @@ export async function startInstance(id) {
   const fileEnv = collectEnvFromBoxConfig(instance.configPath);
   const child = spawn(
     process.execPath,
-    [serverEntry, "serve", "--config", instance.configPath, "--http"],
+    [serverEntry, "serve", "--config-file", instance.configPath],
     {
       cwd: dirname(instance.configPath),
       detached: true,

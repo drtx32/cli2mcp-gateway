@@ -1,5 +1,6 @@
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { resolve } from "node:path";
 
 import { loadBoxConfig, configSummary } from "../box-config.mjs";
 import { RUNTIME_LOG, RUNTIME_PID, ensureRuntimeDirs } from "./paths.mjs";
@@ -33,6 +34,11 @@ function exclusive(fn) {
   return result;
 }
 
+function configFileIdentity(path) {
+  try { return realpathSync.native(path); }
+  catch { return resolve(path); }
+}
+
 function getDetailedInstance(id) {
   const instance = getInstance(id);
   if (!instance) throw new Error("instance not found: " + id);
@@ -64,6 +70,34 @@ async function invoke(method, params = {}) {
       return refreshInstances();
     case "get":
       return getDetailedInstance(params.id);
+    case "up": {
+      if (!params.configPath) throw new Error("configPath is required");
+      const configPath = resolve(params.configPath);
+      const { config } = loadBoxConfig(configPath);
+      if (config.transport.type === "stdio") {
+        throw new Error("runtime-managed instances require an http or sse transport");
+      }
+      const registered = listInstances();
+      const existing = registered.find(item => item.name === config.name);
+      const identity = configFileIdentity(configPath);
+      const sameFile = registered.filter(item => configFileIdentity(item.configPath) === identity);
+      if (existing && !sameFile.some(item => item.id === existing.id)) {
+        throw new Error("box name already belongs to a different configuration; use update explicitly");
+      }
+      if (sameFile.length > 1) {
+        throw new Error("configuration is registered to multiple boxes; use box list to resolve the duplicate registrations explicitly");
+      }
+      const legacy = sameFile[0];
+      if (legacy && !existing) {
+        throw new Error(
+          `configuration is already registered as ${JSON.stringify(legacy.name)}; ` +
+          `use that box name, or run cli2mcp-gateway rename ${legacy.id} <YAML name> before box up`,
+        );
+      }
+      const current = existing && (await refreshInstances()).find(item => item.id === existing.id);
+      if (current?.status === "running" && current.pid) return current;
+      return startInstance((existing ?? createInstance({ name: config.name, configPath })).id);
+    }
     case "create": {
       if (!params.name || !params.configPath) throw new Error("name and configPath are required");
       const loaded = loadBoxConfig(params.configPath);
