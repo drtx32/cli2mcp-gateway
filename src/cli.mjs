@@ -41,7 +41,13 @@ Commands:
 Help:
   cli2mcp-gateway <command> [subcommand] --help
   cli2mcp-gateway help response-mode
-  cli2mcp-gateway help legacy`);
+  cli2mcp-gateway help legacy
+
+MCP responseMode (Gateway-only):
+  In dual / triple tool_mode the synthetic _run MCP tool accepts a Gateway-only responseMode argument.
+  It is not a CLI flag and is never forwarded to the wrapped command.
+  See the _run tool description and input schema, or run: cli2mcp-gateway help response-mode
+  The wrapped CLI's own --help continues to describe its commandPath/args only.`);
 }
 
 function showHelp(topic) {
