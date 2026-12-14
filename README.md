@@ -714,3 +714,23 @@ and execution. A token cannot reuse another token's MCP session. To revoke an
 entry, atomically remove its named record from the policy file with 0600
 permissions; subsequent requests are rejected without a server restart.
 Existing boxes without a policy file retain their original auth behavior.
+
+For routine issuance, declare reusable tool profiles in the box YAML:
+
+```yaml
+auth:
+  mode: bearer
+  bearer_policies_file: ./policies.json
+  bearer_profiles:
+    readonly: [example_list, example_get]
+    editor: [example_list, example_get, example_update]
+```
+
+Use `token create --box NAME` to pick a profile by name or number and confirm.
+For scripting use `token create --box NAME --profile readonly --name coworker`.
+The default box directory is `/etc/cli2mcp/boxes`; use `--config-file BOX.yaml`
+to target a different file. Without `--out`, the credential is saved to
+`tokens/<name>.env` next to the box file. Existing token permissions are
+snapshotted at issuance; changing a profile affects only future tokens.
+The legacy `--policy-file ... --tools ... --out ...` form still works.
+A scoped box must not set `auth.env_file` or `auth.token` at the same time.

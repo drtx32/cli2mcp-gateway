@@ -259,6 +259,7 @@ const BoxSchema = z.object({
     env_file: z.union([EnvFileEntry, z.array(EnvFileEntry)]).optional(),
     env_var: z.string().optional().default("MCP_TOKEN"),
     bearer_policies_file: z.string().min(1).optional(),
+    bearer_profiles: z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), z.array(z.string().regex(/^[a-zA-Z0-9_.-]{1,128}$/)).min(1).max(256).refine(tools => new Set(tools).size === tools.length, "profile has duplicate tools")).optional(),
   }).optional().default({}),
 
   cors: z.object({
@@ -398,6 +399,12 @@ export function loadBoxConfig(configPath, opts = {}) {
   for (const [name, svc] of Object.entries(expanded.services ?? {})) {
     const merged = resolveEnvFiles(svc.env_file, basePath);
     svc.env = { ...merged, ...(svc.env || {}) };
+  }
+  if (expanded.auth?.bearer_policies_file && (expanded.auth.env_file || expanded.auth.token)) {
+    throw new Error("auth.bearer_policies_file cannot be combined with auth.env_file or auth.token; import any legacy token into the policy file first");
+  }
+  if (expanded.auth?.bearer_profiles && !expanded.auth.bearer_policies_file) {
+    throw new Error("auth.bearer_profiles requires auth.bearer_policies_file");
   }
   if (expanded.auth?.env_file) {
     const merged = resolveEnvFiles(expanded.auth.env_file, basePath);
