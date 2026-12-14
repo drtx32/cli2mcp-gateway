@@ -1,0 +1,39 @@
+# Repository maintenance gate
+
+This workflow is deliberately separate from CI and publishing. It is a
+read-only discovery and dispatch gate, not a branch-deletion or merge bot.
+It checks every 15 minutes in the existing 09:00–22:59 Asia/Taipei window.
+An item must be unchanged for at least one hour from both its GitHub update
+and its first observed revision. A second batch cannot be sent until an hour
+after reservation and while any previously reserved candidate remains present.
+Draft PRs, assigned/blocked issues, protected branches and branches with open
+PRs are excluded. Merged P1/P2 threads are advisory until independently verified.
+Branch candidates require evidence review; never delete on an ahead/behind count.
+
+The gate stores only candidate keys, hashes and timestamps in a public Actions
+artifact (no secrets or comment bodies). The reservation is uploaded BEFORE
+sending the webhook, so an uncertain delivery is not blindly retried. A
+missing previous state fails closed; reconcile explicitly if artifacts expire.
+The state is deliberately conservative: an unresolved earlier batch blocks
+new dispatch, even if unrelated new findings appear. This is not a direct
+read of Multica live Runs; the Squad must recheck existing work and SHA before
+delegating. A live Multica pre-dispatch gate is not available with the webhook
+credential alone.
+
+## Activation
+
+1. Keep repository variable `MULTICA_MAINTENANCE_ENABLED` unset or `false`
+   during dry-run. The workflow can only execute from main, never PR code.
+2. Confirm Actions can actually run and upload/restore state. Observe a dry-run
+   across at least two scheduled ticks separated by the one-hour gate.
+3. Confirm current Multica work has settled and the existing Cron has been
+   disabled; only then explicitly set the variable to `true`.
+4. Verify one real webhook delivery, generated Issue and leader Run; pause the
+   variable on any unexpected duplicates. For rollback set it to `false`.
+   Do not re-enable Cron simultaneously. The webhook address is stored only as
+   Actions Secret `MULTICA_WEBHOOK_URL`.
+
+Local tests: `python3 -m unittest discover -s scripts -p test_maintenance_gate.py`.
+A local read-only probe: `python3 scripts/maintenance_gate.py plan` with
+authenticated gh, no dispatch environment variable. Do not commit generated
+state/plan files.
