@@ -49,4 +49,3 @@ export function addBearerPolicy(path, name, tools, output) {
     throw e;
   } finally { closeSync(lockFd); unlinkSync(lock); }
 }
-

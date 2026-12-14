@@ -81,4 +81,3 @@ export async function createToken(argv, io = {input:process.stdin,output:process
   addBearerPolicy(policyPath,name,tools,outputPath);
   io.output.write("Token created: "+outputPath+"\n");
 }
-
