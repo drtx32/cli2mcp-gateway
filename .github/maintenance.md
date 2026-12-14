@@ -4,8 +4,8 @@ This workflow is deliberately separate from CI and publishing. It is a
 read-only discovery and dispatch gate, not a branch-deletion or merge bot.
 It checks every 15 minutes in the existing 09:00–22:59 Asia/Taipei window.
 An item must be unchanged for at least one hour from both its GitHub update
-and its first observed revision. A second batch cannot be sent until an hour
-after reservation and while any previously reserved candidate remains present.
+and its first observed revision. A reserved candidate revision is not sent
+again; unrelated findings may form a later batch after the one-hour cooldown.
 Draft PRs, assigned/blocked issues, protected branches and branches with open
 PRs are excluded. Merged P1/P2 threads are advisory until independently verified.
 Branch candidates require evidence review; never delete on an ahead/behind count.
@@ -14,8 +14,9 @@ The gate stores only candidate keys, hashes and timestamps in a public Actions
 artifact (no secrets or comment bodies). The reservation is uploaded BEFORE
 sending the webhook, so an uncertain delivery is not blindly retried. A
 missing previous state fails closed; reconcile explicitly if artifacts expire.
-The state is deliberately conservative: an unresolved earlier batch blocks
-new dispatch, even if unrelated new findings appear. This is not a direct
+Reservations are per candidate revision; an earlier batch does not block later
+unrelated findings. Closed-issue references only suppress issues in this
+repository, not same-numbered issues elsewhere. This is not a direct
 read of Multica live Runs; the Squad must recheck existing work and SHA before
 delegating. A live Multica pre-dispatch gate is not available with the webhook
 credential alone.

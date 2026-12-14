@@ -22,7 +22,7 @@ QUERY = """query($owner:String!,$repo:String!,$endCursor:String){
  pullRequests(first:20,after:$endCursor,states:[OPEN,MERGED],orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number state isDraft updatedAt headRefName headRefOid headRepository{nameWithOwner}
- mergeable reviewDecision closingIssuesReferences(first:100){pageInfo{hasNextPage} nodes{number}}
+ mergeable reviewDecision closingIssuesReferences(first:100){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}
  reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved comments(first:20){pageInfo{hasNextPage} nodes{body updatedAt}}}}}
  }}}"""
 
@@ -47,18 +47,25 @@ def restore():
     if not run_id:
         return fresh_state()
     runs = gh(f"repos/{REPO}/actions/workflows/maintenance.yml/runs?branch=main&per_page=100")["workflow_runs"]
-    previous = [r for r in runs if str(r["id"]) != run_id]
-    for run in previous:
+    # A rerun keeps the same run id but starts from a fresh runner. Include the
+    # current run's earlier attempt so its reservation is restored instead of
+    # resending a batch that was already reserved.
+    available = []
+    for run in runs:
         artifacts = gh(f"repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
         for artifact in artifacts:
             if artifact["name"] == "maintenance-state" and not artifact["expired"]:
-                raw = gh(f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip", binary=True)
-                with zipfile.ZipFile(io.BytesIO(raw)) as z:
-                    state = json.loads(z.read(STATE.name))
-                if state.get("version") != 1:
-                    raise RuntimeError("Unknown state version")
-                return state
-    if previous:
+                available.append((artifact.get("created_at", ""), artifact["id"], artifact))
+    if available:
+        available.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        artifact = available[0][2]
+        raw = gh(f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip", binary=True)
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            state = json.loads(z.read(STATE.name))
+        if state.get("version") != 1:
+            raise RuntimeError("Unknown state version")
+        return state
+    if any(str(r["id"]) != run_id for r in runs):
         raise RuntimeError("Previous run exists but state unavailable; fail closed, reconcile manually")
     return fresh_state()
 
@@ -79,7 +86,9 @@ def discover():
         if refs["pageInfo"]["hasNextPage"] or threads["pageInfo"]["hasNextPage"]:
             raise RuntimeError("Incomplete review or linked-issue data; fail closed")
         if p["state"] == "OPEN":
-            linked.update(x["number"] for x in refs["nodes"])
+            # Same-numbered issues in other repositories must not hide this repo's issue.
+            linked.update(x["number"] for x in refs["nodes"]
+                          if (x.get("repository") or {}).get("nameWithOwner") == REPO)
         if p["state"] == "MERGED" and (p["headRepository"] or {}).get("nameWithOwner") == REPO:
             merged.setdefault(p["headRefName"], set()).add(p["headRefOid"])
         unresolved = []
@@ -139,12 +148,9 @@ def decide(state, candidates, now, enabled):
         if sent.get(key) == fingerprint:
             continue
         eligible.append({**c, "fingerprint": fingerprint})
-    # A previously dispatched, still-present candidate blocks further automatic batches
-    # until reconciled. Fail closed rather than repeatedly create tasks for active work.
-    outstanding = sorted(current & sent.keys())
+    # A sent fingerprint already suppresses resending that exact revision. Do not
+    # let a still-present, unchanged candidate block unrelated later batches forever.
     eligible.sort(key=lambda c: c["key"])
-    if outstanding:
-        return [], "previous_batch_still_present"
     if state["last_dispatch"] and now - state["last_dispatch"] < HOUR:
         return [], "cooldown"
     if not eligible:
