@@ -23,13 +23,17 @@ credential alone.
 
 ## Activation
 
-1. Keep repository variable `MULTICA_MAINTENANCE_ENABLED` unset or `false`
-   during dry-run. The workflow can only execute from main, never PR code.
-2. Confirm Actions can actually run and upload/restore state. Observe a dry-run
+1. Copy `.github/workflows/maintenance.yml`, `.github/workflows/scripts/`, and
+   this guide into the target repository. The gate discovers the target repository
+   and its default branch at runtime; scheduled runs therefore work across repos.
+   Manual runs are allowed only from that repository’s default branch.
+2. Keep repository variable `MULTICA_MAINTENANCE_ENABLED` unset or `false`
+   during dry-run.
+3. Confirm Actions can actually run and upload/restore state. Observe a dry-run
    across at least two scheduled ticks separated by the one-hour gate.
-3. Confirm current Multica work has settled and the existing Cron has been
+4. Confirm current Multica work has settled and the existing Cron has been
    disabled; only then explicitly set the variable to `true`.
-4. Verify one real webhook delivery, generated Issue and leader Run; pause the
+5. Verify one real webhook delivery, generated Issue and leader Run; pause the
    variable on any unexpected duplicates. For rollback set it to `false`.
    Do not re-enable Cron simultaneously. The webhook address is stored only as
    Actions Secret `MULTICA_WEBHOOK_URL`.
@@ -38,3 +42,12 @@ Local tests: `python3 -m unittest discover -s .github/workflows/scripts -p test_
 A local read-only probe: `python3 .github/workflows/scripts/maintenance_gate.py plan` with
 authenticated gh, no dispatch environment variable. Do not commit generated
 state/plan files.
+
+
+## Reuse configuration
+
+The workflow expects the target repository to define the same optional
+`MULTICA_MAINTENANCE_ENABLED` variable and `MULTICA_WEBHOOK_URL` secret. Keep
+`maintenance.yml` as the workflow filename because state restoration locates its
+runs by that path. The GitHub token needs read access to contents, pull requests,
+issues, and Actions artifacts; no personal access token is required.

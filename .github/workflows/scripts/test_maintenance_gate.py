@@ -64,7 +64,7 @@ class DiscoverTests(unittest.TestCase):
             if path == "graphql":
                 return [{"data": {"repository": {"pullRequests": {"nodes": [pr]}}}}]
             if path == prefix:
-                return {"default_branch": "main"}
+                return {"default_branch": "trunk"}
             if path == prefix + "/issues?state=open&per_page=100":
                 return [[issue]]
             if path == prefix + "/branches?per_page=100":
@@ -91,7 +91,9 @@ class RestoreTests(unittest.TestCase):
         raw = buffer.getvalue()
         def fake_gh(*args, binary=False, **kwargs):
             path = args[0]
-            if path == f"repos/{gate.REPO}/actions/workflows/maintenance.yml/runs?branch=main&per_page=100":
+            if path == f"repos/{gate.REPO}":
+                return {"default_branch": "trunk"}
+            if path == f"repos/{gate.REPO}/actions/workflows/maintenance.yml/runs?branch=trunk&per_page=100":
                 return {"workflow_runs": [{"id": run_id}]}
             if path == f"repos/{gate.REPO}/actions/runs/{run_id}/artifacts?per_page=100":
                 return {"artifacts": [artifact]}

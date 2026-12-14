@@ -46,7 +46,8 @@ def restore():
     run_id = os.environ.get("GITHUB_RUN_ID")
     if not run_id:
         return fresh_state()
-    runs = gh(f"repos/{REPO}/actions/workflows/maintenance.yml/runs?branch=main&per_page=100")["workflow_runs"]
+    default_branch = gh(f"repos/{REPO}")["default_branch"]
+    runs = gh(f"repos/{REPO}/actions/workflows/maintenance.yml/runs?branch={default_branch}&per_page=100")["workflow_runs"]
     # A rerun keeps the same run id but starts from a fresh runner. Include the
     # current run's earlier attempt so its reservation is restored instead of
     # resending a batch that was already reserved.
