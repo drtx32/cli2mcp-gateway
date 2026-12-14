@@ -7,10 +7,18 @@ import { addBearerPolicy } from "./bearer-policies.mjs";
 
 const label = /^[a-zA-Z0-9_-]{1,64}$/;
 export const tokenCreateUsage = [
-  "cli2mcp-gateway token create --box NAME [--profile PROFILE --name LABEL] [--out FILE]",
-  "cli2mcp-gateway token create --config-file BOX.yaml [--profile PROFILE --name LABEL] [--out FILE]",
-  "cli2mcp-gateway token create --policy-file FILE --tools TOOL1,TOOL2 --name LABEL --out FILE",
-  "Without --profile or --tools, choose a profile interactively. --tools remains the exact-name override.",
+  "Usage: cli2mcp-gateway token create [options]",
+  "",
+  "Options:",
+  "  --box NAME           Use a registered box YAML",
+  "  --config-file FILE   Use a box YAML by path instead",
+  "  --profile NAME       Use a permission profile from YAML",
+  "  --name LABEL         Name this token",
+  "  --out FILE           Private output (default: tokens/<name>.env)",
+  "  --tools LIST         Advanced: exact comma-separated MCP tool names",
+  "  --policy-file FILE   Advanced: direct policy file; requires --tools, --name and --out",
+  "",
+  "Omit --profile and --tools to choose a profile interactively.",
 ].join("\n");
 
 export async function createToken(argv, io = {input:process.stdin,output:process.stdout}) {
