@@ -1,0 +1,42 @@
+name: Repository maintenance gate
+on:
+  schedule:
+    # 09:00-22:59 Asia/Taipei (UTC+8), offset from the busy top of the hour.
+    - cron: '7,22,37,52 1-14 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+concurrency:
+  group: repository-maintenance-gate
+  cancel-in-progress: false
+jobs:
+  inspect:
+    # Never expose the webhook to PR code or a non-default branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DISPATCH_ENABLED: ${{ vars.MULTICA_MAINTENANCE_ENABLED == 'true' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test gate
+        run: python3 -m unittest discover -s .github/workflows/scripts -p test_maintenance_gate.py
+      - name: Inspect repository
+        run: python3 .github/workflows/scripts/maintenance_gate.py plan
+      - name: Persist reservation before delivery
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-state
+          path: maintenance-state.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Deliver reserved batch
+        env:
+          MULTICA_WEBHOOK_URL: ${{ secrets.MULTICA_WEBHOOK_URL }}
+        run: python3 .github/workflows/scripts/maintenance_gate.py send
