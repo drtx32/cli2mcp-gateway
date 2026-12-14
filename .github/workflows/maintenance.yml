@@ -26,9 +26,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Test gate
-        run: python3 -m unittest discover -s scripts -p test_maintenance_gate.py
+        run: python3 -m unittest discover -s .github/workflows/scripts -p test_maintenance_gate.py
       - name: Inspect repository
-        run: python3 scripts/maintenance_gate.py plan
+        run: python3 .github/workflows/scripts/maintenance_gate.py plan
       - name: Persist reservation before delivery
         uses: actions/upload-artifact@v4
         with:
@@ -39,4 +39,4 @@ jobs:
       - name: Deliver reserved batch
         env:
           MULTICA_WEBHOOK_URL: ${{ secrets.MULTICA_WEBHOOK_URL }}
-        run: python3 scripts/maintenance_gate.py send
+        run: python3 .github/workflows/scripts/maintenance_gate.py send

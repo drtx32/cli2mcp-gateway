@@ -33,7 +33,7 @@ credential alone.
    Do not re-enable Cron simultaneously. The webhook address is stored only as
    Actions Secret `MULTICA_WEBHOOK_URL`.
 
-Local tests: `python3 -m unittest discover -s scripts -p test_maintenance_gate.py`.
-A local read-only probe: `python3 scripts/maintenance_gate.py plan` with
+Local tests: `python3 -m unittest discover -s .github/workflows/scripts -p test_maintenance_gate.py`.
+A local read-only probe: `python3 .github/workflows/scripts/maintenance_gate.py plan` with
 authenticated gh, no dispatch environment variable. Do not commit generated
 state/plan files.
