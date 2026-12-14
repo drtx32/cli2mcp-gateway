@@ -258,6 +258,7 @@ const BoxSchema = z.object({
     token: z.string().optional(),                  // inline (dev)
     env_file: z.union([EnvFileEntry, z.array(EnvFileEntry)]).optional(),
     env_var: z.string().optional().default("MCP_TOKEN"),
+    bearer_policies_file: z.string().min(1).optional(),
   }).optional().default({}),
 
   cors: z.object({
@@ -407,6 +408,10 @@ export function loadBoxConfig(configPath, opts = {}) {
     if (!expanded.auth.token && expanded.auth.mode === "bearer" && process.env[varName]) {
       expanded.auth.token = process.env[varName];
     }
+  }
+
+  if (expanded.auth?.bearer_policies_file) {
+    expanded.auth.bearer_policies_file = resolve(basePath, expanded.auth.bearer_policies_file);
   }
 
   // 4. Validate via zod.

@@ -694,3 +694,23 @@ The CLI runs in whatever directory you point it at via `CLI_CWD` — no `sandbox
 ## License
 
 MIT © drtx32
+
+### Scoped Bearer tokens (HTTP)
+
+Set `auth.mode: bearer` and `auth.bearer_policies_file: ./policies.json`
+in the box config, then issue one token per client or person:
+
+```sh
+cli2mcp-gateway token create --policy-file ./policies.json \
+  --name analyst --tools example_list,example_get --out ./analyst.env
+```
+
+Replace the example tools with their exact MCP names. The token is written to a
+new mode-0600 file, never printed. The policy file stores only its SHA-256
+digest, name, and explicit tool allowlist. Omit generic run/workspace tools
+unless they are intended to grant their entire documented capability.
+Use an owner-only directory for both files. Scope is enforced on discovery
+and execution. A token cannot reuse another token's MCP session. To revoke an
+entry, atomically remove its named record from the policy file with 0600
+permissions; subsequent requests are rejected without a server restart.
+Existing boxes without a policy file retain their original auth behavior.

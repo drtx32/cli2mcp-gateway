@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { addBearerPolicy } from "./bearer-policies.mjs";
 import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { instanceStderrFile, instanceStdoutFile } from "./runtime/paths.mjs";
 import { callRuntime } from "./runtime/client.mjs";
@@ -11,6 +12,7 @@ function usage() {
   console.log(`Usage:
   cli2mcp-gateway serve [--config-file FILE] [--http|--stdio]
   cli2mcp-gateway config check|list --config-file FILE
+  cli2mcp-gateway token create --policy-file FILE --name NAME --tools TOOL1,TOOL2 --out FILE
   cli2mcp-gateway box up --config-file FILE
   cli2mcp-gateway box list
   cli2mcp-gateway box logs NAME|ID [--tail N] [--follow]
@@ -101,6 +103,11 @@ async function run() {
     return;
   }
 
+  if (command === "token" && args[1] === "create") {
+    addBearerPolicy(resolve(required(option("--policy-file"), "--policy-file required")), required(option("--name"), "--name required"), required(option("--tools"), "--tools required").split(","), resolve(required(option("--out"), "--out required")));
+    console.log("Token created in the requested private output file.");
+    return;
+  }
   if (command === "config") {
     const subcommand = args[1];
     const rest = subcommand?.startsWith("-") ? args.slice(1) : args.slice(2);

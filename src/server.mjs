@@ -16,6 +16,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { loadBearerPolicies, matchBearerPolicy } from "./bearer-policies.mjs";
 import { isValidOAuthClientName, openOAuthClientStore } from "./oauth-client-store.mjs";
 import express from "express";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -776,7 +777,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
   throw new Error(`dispatchSyntheticCall: unknown dispatch kind "${kind}"`);
 }
 
-function createServer() {
+function createServer(toolScope = null) {
   const server = new Server(
     { name: "cli2mcp-gateway", version: "1.0.0" },
     { capabilities: { tools: {} } },
@@ -789,7 +790,7 @@ function createServer() {
     // downstream client still sees the full tool contract. It also never
     // returns `execution` — see UPSTREAM_TOOL_META_FIELDS for why a task
     // support declaration must not be proxied we cannot honour.
-    tools: tools.map((tool) => ({
+    tools: tools.filter((tool) => !toolScope || toolScope.has(tool.name)).map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: tool.inputSchema,
@@ -801,7 +802,7 @@ function createServer() {
     return withToolCallInfoLog(() => info, async () => {
         const { name, arguments: callArgs = {} } = request.params;
         const tool = toolByName.get(name);
-        if (!tool) throw new Error(`Tool not allowlisted: ${name}`);
+        if (!tool || (toolScope && !toolScope.has(name))) throw new Error(`Tool not allowlisted: ${name}`);
 
         // Look up the owning service from the dispatch table so per-call
         // dispatch (CLI command, cwd, timeout, env) comes from box config.
@@ -1086,9 +1087,25 @@ async function runHttp() {
     }
   }
 
+  const policiesFile = box.config.auth?.bearer_policies_file;
+  if (policiesFile) {
+    if (env.AUTH_MODE !== "bearer" || oauthNeeded) throw Error("bearer_policies_file requires bearer-only auth");
+    for (const policy of loadBearerPolicies(policiesFile).values()) {
+      if (policy.tools.some(t => !toolByName.has(t))) throw Error("bearer policy names an unknown tool");
+    }
+  }
+
   async function authorized(req, res) {
     const header = req.headers.authorization || "";
     const supplied = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (policiesFile) {
+      let policy;
+      try { policy = matchBearerPolicy(policiesFile, supplied, toolByName); }
+      catch { res.status(503).json({ error: "authentication unavailable" }); return false; }
+      if (!policy) { res.status(401).set("WWW-Authenticate", 'Bearer realm="cli2mcp-gateway"').json({ error: "unauthorized" }); return false; }
+      req.gatewayBearerPolicy = policy;
+      return true;
+    }
     const bearerOk = ["bearer", "both"].includes(env.AUTH_MODE) && env.TOKEN && safeEqual(supplied, env.TOKEN);
     const oauthToken = oauthTokens.get(supplied);
     const oauthOk = oauthNeeded && oauthToken && oauthToken.expiresAt > Date.now();
@@ -1394,6 +1411,11 @@ async function runHttp() {
     if (!(await authorized(req, res))) return;
     const sessionId = req.headers["mcp-session-id"];
     let transport = sessionId ? transports.get(sessionId) : undefined;
+    const policy = req.gatewayBearerPolicy;
+    if (policy && sessionId && (!transport || transport.bearerSessionKey !== policy.sessionKey)) {
+      res.status(404).json({ jsonrpc: "2.0", error: { code: -32000, message: "MCP session not found for this credential" }, id: null });
+      return;
+    }
 
     try {
       if (!transport && req.method === "POST" && isInitializeRequest(req.body)) {
@@ -1404,7 +1426,8 @@ async function runHttp() {
         transport.onclose = () => {
           if (transport.sessionId) transports.delete(transport.sessionId);
         };
-        await createServer().connect(transport);
+        if (policy) transport.bearerSessionKey = policy.sessionKey;
+        await createServer(policy?.tools).connect(transport);
       }
 
       if (!transport) {
@@ -1471,5 +1494,6 @@ async function runHttp() {
 if (wantHttp) {
   await runHttp();
 } else {
+  if (box.config.auth?.bearer_policies_file) throw Error("bearer_policies_file requires HTTP");
   await runStdio();
 }
