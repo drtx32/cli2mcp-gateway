@@ -75,18 +75,68 @@ function validateContentBlock(block, index) {
       }
       break;
     case "resource":
-      if (!isPlainObject(block.resource)) {
-        throw invalidEnvelope(`MCP envelope content[${index}] resource block must have a resource object`);
-      }
+      validateResourceContents(block.resource, index);
       break;
     case "resource_link":
-      if (typeof block.uri !== "string" || typeof block.name !== "string") {
-        throw invalidEnvelope(`MCP envelope content[${index}] resource_link block must have string uri and name`);
-      }
+      validateResourceLink(block, index);
       break;
     default:
       throw invalidEnvelope(`MCP envelope content[${index}] has unsupported type "${block.type}"`);
   }
+}
+
+// MCP 2025-03-26 EmbeddedResource: a TextResourceContents or
+// BlobResourceContents object, discriminated by `text` vs `blob`.
+function validateResourceContents(resource, index) {
+  if (!isPlainObject(resource)) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource block must have a resource object`);
+  }
+  if (!isNonEmptyString(resource.uri)) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource must have a non-empty string uri`);
+  }
+  const hasText = resource.text !== undefined;
+  const hasBlob = resource.blob !== undefined;
+  if (hasText === hasBlob) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource must contain exactly one of text or blob`);
+  }
+  if (hasText && typeof resource.text !== "string") {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource text must be a string`);
+  }
+  if (hasBlob && typeof resource.blob !== "string") {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource blob must be a base64 string`);
+  }
+  if (resource.mimeType !== undefined && typeof resource.mimeType !== "string") {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource mimeType must be a string`);
+  }
+  if (resource._meta !== undefined && !isPlainObject(resource._meta)) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource _meta must be an object`);
+  }
+}
+
+// MCP 2025-03-26 ResourceLink: required uri/name plus typed optional fields.
+function validateResourceLink(block, index) {
+  if (!isNonEmptyString(block.uri) || !isNonEmptyString(block.name)) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource_link must have non-empty string uri and name`);
+  }
+  const stringFields = ["description", "mimeType", "title"];
+  for (const field of stringFields) {
+    if (block[field] !== undefined && typeof block[field] !== "string") {
+      throw invalidEnvelope(`MCP envelope content[${index}] resource_link ${field} must be a string`);
+    }
+  }
+  if (block.size !== undefined && (typeof block.size !== "number" || !Number.isFinite(block.size) || block.size < 0)) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource_link size must be a non-negative finite number`);
+  }
+  if (block.annotations !== undefined && !isPlainObject(block.annotations)) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource_link annotations must be an object`);
+  }
+  if (block._meta !== undefined && !isPlainObject(block._meta)) {
+    throw invalidEnvelope(`MCP envelope content[${index}] resource_link _meta must be an object`);
+  }
+}
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.length > 0;
 }
 
 function invalidEnvelope(message) {
