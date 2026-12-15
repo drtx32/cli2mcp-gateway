@@ -31,6 +31,15 @@ export function parseMcpEnvelope(text) {
   if (result.content !== undefined && !Array.isArray(result.content)) {
     throw invalidEnvelope("MCP envelope content must be an array");
   }
+  if (Array.isArray(result.content)) {
+    result.content.forEach((block, index) => validateContentBlock(block, index));
+  }
+  if (result.structuredContent !== undefined && !isPlainObject(result.structuredContent)) {
+    throw invalidEnvelope("MCP envelope structuredContent must be an object");
+  }
+  if (result.isError !== undefined && typeof result.isError !== "boolean") {
+    throw invalidEnvelope("MCP envelope isError must be a boolean");
+  }
   if (!result.content?.length && result.structuredContent === undefined && !result.isError) {
     return {
       content: [{ type: "text", text: "MCP envelope contained no content; retry with a narrower request." }],
@@ -43,6 +52,41 @@ export function parseMcpEnvelope(text) {
     ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
     isError: Boolean(result.isError),
   };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validateContentBlock(block, index) {
+  if (!isPlainObject(block) || typeof block.type !== "string") {
+    throw invalidEnvelope(`MCP envelope content[${index}] must be a content block object`);
+  }
+  switch (block.type) {
+    case "text":
+      if (typeof block.text !== "string") {
+        throw invalidEnvelope(`MCP envelope content[${index}] text block must have a string text`);
+      }
+      break;
+    case "image":
+    case "audio":
+      if (typeof block.data !== "string" || typeof block.mimeType !== "string") {
+        throw invalidEnvelope(`MCP envelope content[${index}] ${block.type} block must have string data and mimeType`);
+      }
+      break;
+    case "resource":
+      if (!isPlainObject(block.resource)) {
+        throw invalidEnvelope(`MCP envelope content[${index}] resource block must have a resource object`);
+      }
+      break;
+    case "resource_link":
+      if (typeof block.uri !== "string" || typeof block.name !== "string") {
+        throw invalidEnvelope(`MCP envelope content[${index}] resource_link block must have string uri and name`);
+      }
+      break;
+    default:
+      throw invalidEnvelope(`MCP envelope content[${index}] has unsupported type "${block.type}"`);
+  }
 }
 
 function invalidEnvelope(message) {
