@@ -35,3 +35,17 @@ test('Typer boxed options carry the inline text and required marker', () => {
   assert.equal(schema.properties.title.description,'Full title');
   assert.equal(schema.properties.author.description,'Research author Use the handbook name.');
 });
+
+test('Typer Rich aliases with an inline value keep the long name canonical', () => {
+  const text = [
+    ' Usage: demo greet [OPTIONS]',
+    '╭─ Options ──────────────────────────────────────────────────────────────╮',
+    '│    --name -n TEXT  Person name                                        │',
+    '╰───────────────────────────────────────────────────────────────────────╯'
+  ].join('\n');
+  const shape = parseSubcommandSchema(text, ['greet']);
+  const schema = toInputSchema(shape);
+
+  assert.deepEqual(Object.keys(schema.properties), ['name']);
+  assert.deepEqual(buildArgv(shape, { name: 'Alice' }), ['--name', 'Alice']);
+});
