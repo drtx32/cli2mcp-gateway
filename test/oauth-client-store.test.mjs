@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { openOAuthClientStore } from '../src/oauth-client-store.mjs';
 
 test('OAuth client store removes expired registrations and rejects corrupt files', () => {
@@ -34,6 +36,32 @@ test('OAuth client store fails initialization when its parent path is not a dire
   try {
     assert.throws(() => openOAuthClientStore(join(parentFile, 'clients.json')), /cannot initialize/);
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('OAuth client store rejects a read-only parent without changing existing data', { skip: process.platform === 'win32' }, () => {
+  const directory = mkdtempSync(join('/tmp', 'oauth-store-readonly-'));
+  const storePath = join(directory, 'clients.json');
+  const original = JSON.stringify({ formatVersion: 1, clients: [] }, null, 2) + '\n';
+  try {
+    writeFileSync(storePath, original, { mode: 0o600 });
+    const modulePath = join(directory, 'oauth-client-store.mjs');
+    copyFileSync(new URL('../src/oauth-client-store.mjs', import.meta.url), modulePath);
+    // Permit an unprivileged child to traverse the isolated test directory.
+    chmodSync(directory, 0o755);
+    chmodSync(storePath, 0o600);
+    chmodSync(directory, 0o555);
+    const source = `import { openOAuthClientStore } from ${JSON.stringify(pathToFileURL(modulePath).href)}; openOAuthClientStore(${JSON.stringify(storePath)});`;
+    const options = typeof process.getuid === 'function' && process.getuid() === 0
+      ? { uid: 65534, gid: 65534 }
+      : {};
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], { encoding: 'utf8', ...options });
+    assert.notEqual(result.status, 0, 'initialization must fail when persistence cannot create and rename');
+    assert.match(result.stderr, /cannot create and atomically replace files/);
+    assert.equal(readFileSync(storePath, 'utf8'), original);
+  } finally {
+    chmodSync(directory, 0o755);
     rmSync(directory, { recursive: true, force: true });
   }
 });
