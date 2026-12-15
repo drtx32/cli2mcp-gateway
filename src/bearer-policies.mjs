@@ -1,3 +1,4 @@
+import { validateCommandScopes } from "./command-scopes.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, openSync, closeSync, readFileSync, fstatSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 export const digestToken = value => createHash("sha256").update(value).digest("hex");
@@ -17,7 +18,8 @@ export function loadBearerPolicies(path) {
           x.tools.some(t => typeof t !== "string" || !tool.test(t)) || new Set(x.tools).size !== x.tools.length) throw Error("invalid bearer policy entry");
       names.add(x.name);
       const tools = [...x.tools].sort();
-      policies.set(x.sha256, {name:x.name, sha256:x.sha256, tools});
+      validateCommandScopes(x.commands, tools);
+      policies.set(x.sha256, {name:x.name, sha256:x.sha256, tools, ...(x.commands === undefined ? {} : {commands:x.commands})});
     }
     return policies;
   } finally { closeSync(fd); }
@@ -27,10 +29,11 @@ export function matchBearerPolicy(path, token, knownTools) {
   const hash = digestToken(token);
   const policy = loadBearerPolicies(path).get(hash);
   if (!policy || policy.tools.some(t => !knownTools.has(t))) return null;
-  return { sessionKey:digestToken(JSON.stringify(policy)), tools:new Set(policy.tools) };
+  return { sessionKey:digestToken(JSON.stringify(policy)), tools:new Set(policy.tools), commands:policy.commands };
 }
-export function addBearerPolicy(path, name, tools, output) {
+export function addBearerPolicy(path, name, tools, output, commands) {
   if (!label.test(name) || !tools.length || tools.some(t => !tool.test(t)) || tools.length !== new Set(tools).size || tools.length > 256) throw Error("invalid name or tool allowlist");
+  validateCommandScopes(commands, tools);
   const lock = path + ".lock";
   const lockFd = openSync(lock, "wx", 0o600);
   const tmp = path + ".tmp-" + randomBytes(12).toString("hex");
@@ -41,7 +44,7 @@ export function addBearerPolicy(path, name, tools, output) {
     if (current.size >= 256 || [...current.values()].some(x => x.name === name)) throw Error("token name already exists or limit reached");
     const token = randomBytes(32).toString("hex");
     writeFileSync(output, "MCP_TOKEN=" + token + "\n", {mode:0o600,flag:"wx"}); wroteToken=true;
-    writeFileSync(tmp, JSON.stringify([...current.values(),{name,sha256:digestToken(token),tools:[...tools].sort()}],null,2)+"\n", {mode:0o600,flag:"wx"});
+    writeFileSync(tmp, JSON.stringify([...current.values(),{name,sha256:digestToken(token),tools:[...tools].sort(),...(commands === undefined ? {} : {commands})}],null,2)+"\n", {mode:0o600,flag:"wx"});
     renameSync(tmp,path);
   } catch(e) {
     if(wroteToken) unlinkSync(output);

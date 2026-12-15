@@ -233,6 +233,18 @@ const NamingSchema = z.object({
   auto_unwrap_single_service: z.boolean().optional().default(false),
 }).optional().default({});
 
+const BearerToolList = z.array(z.string().regex(/^[a-zA-Z0-9_.-]{1,128}$/)).min(1).max(256).refine(tools => new Set(tools).size === tools.length, "profile has duplicate tools");
+const BearerProfileSchema = z.union([
+  BearerToolList,
+  z.object({
+    tools: BearerToolList,
+    commands: z.record(z.string(), z.array(z.object({
+      path: z.array(z.string()),
+      args: z.array(z.string().nullable()).optional(),
+    }).strict())),
+  }).strict(),
+]);
+
 const BoxSchema = z.object({
   name: z.string().min(1),
   version: z.string().optional(),
@@ -259,7 +271,7 @@ const BoxSchema = z.object({
     env_file: z.union([EnvFileEntry, z.array(EnvFileEntry)]).optional(),
     env_var: z.string().optional().default("MCP_TOKEN"),
     bearer_policies_file: z.string().min(1).optional(),
-    bearer_profiles: z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), z.array(z.string().regex(/^[a-zA-Z0-9_.-]{1,128}$/)).min(1).max(256).refine(tools => new Set(tools).size === tools.length, "profile has duplicate tools")).optional(),
+    bearer_profiles: z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), BearerProfileSchema).optional(),
   }).optional().default({}),
 
   cors: z.object({

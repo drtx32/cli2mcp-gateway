@@ -16,6 +16,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { enforceCommandScope } from "./command-scopes.mjs";
 import { loadBearerPolicies, matchBearerPolicy } from "./bearer-policies.mjs";
 import { isValidOAuthClientName, openOAuthClientStore } from "./oauth-client-store.mjs";
 import express from "express";
@@ -777,7 +778,8 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
   throw new Error(`dispatchSyntheticCall: unknown dispatch kind "${kind}"`);
 }
 
-function createServer(toolScope = null) {
+function createServer(policy = null) {
+  const toolScope = policy?.tools;
   const server = new Server(
     { name: "cli2mcp-gateway", version: "1.0.0" },
     { capabilities: { tools: {} } },
@@ -862,6 +864,11 @@ function createServer(toolScope = null) {
         // local synthetic one — and so the synthetic handlers don't fall through
         // to "forward upstream as svc_help".
         if (tool.dispatch && (tool.dispatch.kind === "help" || tool.dispatch.kind === "run")) {
+          if (policy?.commands) {
+            const rules = Object.hasOwn(policy.commands, name) ? policy.commands[name] : undefined;
+            const help = enforceCommandScope(tool.dispatch.kind, svc.adapter, rules, callArgs);
+            if (help) return help;
+          }
           return await dispatchSyntheticCall(tool, dispatch, callArgs, { serviceCwd, serviceTimeout, serviceMaxBytes, serviceEnv });
         }
 
@@ -1092,6 +1099,9 @@ async function runHttp() {
     if (env.AUTH_MODE !== "bearer" || oauthNeeded) throw Error("bearer_policies_file requires bearer-only auth");
     for (const policy of loadBearerPolicies(policiesFile).values()) {
       if (policy.tools.some(t => !toolByName.has(t))) throw Error("bearer policy names an unknown tool");
+      for (const name of Object.keys(policy.commands ?? {})) {
+        if (!["run", "help"].includes(toolByName.get(name)?.dispatch?.kind)) throw Error("command scope must target a synthetic run/help tool");
+      }
     }
   }
 
@@ -1427,7 +1437,7 @@ async function runHttp() {
           if (transport.sessionId) transports.delete(transport.sessionId);
         };
         if (policy) transport.bearerSessionKey = policy.sessionKey;
-        await createServer(policy?.tools).connect(transport);
+        await createServer(policy).connect(transport);
       }
 
       if (!transport) {

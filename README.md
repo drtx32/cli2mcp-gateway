@@ -734,3 +734,46 @@ to target a different file. Without `--out`, the credential is saved to
 snapshotted at issuance; changing a profile affects only future tokens.
 The legacy `--policy-file ... --tools ... --out ...` form still works.
 A scoped box must not set `auth.env_file` or `auth.token` at the same time.
+
+#### Restrict synthetic run and help to exact commands
+
+In dual or triple mode, a scoped token can use synthetic tools without granting
+the entire CLI. Use the **actual MCP tool names** from the box catalog:
+
+```yaml
+auth:
+  mode: bearer
+  bearer_policies_file: ./policies.json
+  bearer_profiles:
+    reader:
+      tools: [zsxq_run, zsxq_help]
+      commands:
+        zsxq_run:
+          - path: [topic, +search]
+            args: [null]
+        zsxq_help:
+          - path: [topic, +search]
+            args: [null]
+```
+
+The path above is illustrative; configure the full, approved command path
+for your wrapped binary. Issue with `cli2mcp-gateway token create --box zsxq
+--profile reader --name reader`. Rules are copied into the issued token's
+policy entry. Paths are exact, not prefixes or wildcards. CLI arguments must
+match a template in length and order; omitted `args` allows no extra
+arguments. A string is literal, and `null` allows one nonempty argument that
+does not begin with a hyphen. Only put placeholders where the wrapped CLI
+takes inert values, never where it interprets nested commands, paths to
+configuration, or other executable input. For such commands use a typed
+wrapper instead. Scoped run does not accept stdin. For MCP adapters use a
+one-element path with the exact upstream tool name and omit the argv template;
+the upstream tool governs its own named arguments.
+
+Scoped help prints the token's configured paths and argument templates without
+running native help, so it does not list other commands or workspace. Give
+run and help separate rule lists (or mirror them). Existing array profiles
+and tool-only policies retain their previous behavior, including unrestricted
+synthetic tools if explicitly granted. When a policy has a `commands` map,
+synthetic run/help calls without a matching rule are denied. Direct tools and
+workspace still require their own tool-level grants; do not grant another tool
+that exposes a command you intend to restrict.

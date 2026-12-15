@@ -45,7 +45,12 @@ export async function createToken(argv, io = {input:process.stdin,output:process
   }
   let name=values.name, selected=values.profile, tools=values.tools?.split(",").map(t=>t.trim());
   if (selected && !Object.hasOwn(profiles,selected)) throw Error("Unknown profile. Available: "+Object.keys(profiles).join(", "));
-  if (selected) tools=profiles[selected];
+  let commands;
+  const applyProfile = profile => {
+    tools = Array.isArray(profile) ? profile : profile.tools;
+    commands = Array.isArray(profile) ? undefined : profile.commands;
+  };
+  if (selected) applyProfile(profiles[selected]);
   const interactive = !tools || !name;
   if (interactive) {
     if (!io.input.isTTY || !io.output.isTTY) throw Error("For scripts, pass --name and --profile (or --tools).");
@@ -54,17 +59,17 @@ export async function createToken(argv, io = {input:process.stdin,output:process
     try {
       if (!tools) {
         if (!choices.length) throw Error("No profiles in this box. Add auth.bearer_profiles or pass --tools.");
-        io.output.write("Choose a permission profile:\n"+choices.map(([k,v],i)=>"  "+(i+1)+". "+k+" ("+v.length+" tools)").join("\n")+"\n");
+        io.output.write("Choose a permission profile:\n"+choices.map(([k,v],i)=>"  "+(i+1)+". "+k+" ("+(Array.isArray(v)?v:v.tools).length+" tools)").join("\n")+"\n");
         const pick=(await rl.question("Profile number or name (Enter cancels): ")).trim();
         if (!pick) return;
         selected=/^[1-9][0-9]*$/.test(pick)?choices[Number(pick)-1]?.[0]:pick;
         if (!selected || !Object.hasOwn(profiles,selected)) throw Error("Unknown profile; nothing created.");
-        tools=profiles[selected];
+        applyProfile(profiles[selected]);
       }
       if (!name) name=(await rl.question("Token name (Enter cancels): ")).trim();
       if (!name) return;
       if (!label.test(name)) throw Error("Invalid token name.");
-      io.output.write("Token: "+name+"\nTools: "+tools.join(", ")+"\n");
+      io.output.write("Token: "+name+"\nTools: "+tools.join(", ")+"\n"+(commands ? "Command scopes: "+JSON.stringify(commands)+"\n" : ""));
       if (!/^y(es)?$/i.test((await rl.question("Create this token? [y/N] ")).trim())) return;
     } finally { rl.close(); }
   }
@@ -78,6 +83,6 @@ export async function createToken(argv, io = {input:process.stdin,output:process
     if(!info.isDirectory() || info.mode&0o077 || (process.getuid && info.uid!==process.getuid())) throw Error("Token directory must be owned by the caller and private (0700).");
     outputPath=resolve(dir,name+".env");
   }
-  addBearerPolicy(policyPath,name,tools,outputPath);
+  addBearerPolicy(policyPath,name,tools,outputPath,commands);
   io.output.write("Token created: "+outputPath+"\n");
 }
