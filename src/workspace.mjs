@@ -41,7 +41,14 @@ import {
 } from "node:fs";
 import { stat, readdir, rm } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { EXTRACT_MARKER, extractArchive, isExtractInternal, pruneExtractedDirectories } from "./workspace-extract.mjs";
+import {
+  extractArchive,
+  isActiveExtractStage,
+  isExtractInternal,
+  isExtractMarker,
+  isExtractStageName,
+  pruneExtractedDirectories,
+} from "./workspace-extract.mjs";
 
 const DEFAULT_MAX_TOTAL_BYTES = 1_073_741_824;   // 1 GiB
 const DEFAULT_MAX_FILE_BYTES = 33_554_432;       // 32 MiB
@@ -334,7 +341,7 @@ const CLEANUP_POLICIES = new Set(["oldest_first", "largest_first", "none"]);
  *
  * @returns {Promise<{deleted: number, bytesReclaimed: number}>}
  */
-export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = readdir, lstatFn = lstatSync } = {}) {
+export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = readdir, lstatFn = lstatSync, isActiveStageFn = isActiveExtractStage } = {}) {
   if (!runtime.root) return { deleted: 0, bytesReclaimed: 0, permissionErrors: [] };
   // Collect every file under the root. We use lstat so symlinks aren't
   // followed into the budget — a symlink to a 1GB file shouldn't push us
@@ -358,10 +365,23 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
       );
     }
     for (const ent of ents) {
-      if (isExtractInternal(ent.name)) {
-        if (rel !== "." && ent.name === EXTRACT_MARKER && ent.isFile()) extracted.push(abs);
+      const childRel = rel === "." ? ent.name : `${rel}${sep}${ent.name}`;
+      const childAbs = `${abs}${sep}${ent.name}`;
+      // Extraction markers are bookkeeping files, not agent content: skip
+      // their bytes but remember completed extraction directories for TTL
+      // pruning.
+      if (isExtractMarker(ent.name)) {
+        // `abs` is the directory that owns the marker; pruneExtractedDirectories
+        // expects the extraction directory itself, not the marker file.
+        if (rel !== "." && ent.isFile()) extracted.push(abs);
         continue;
       }
+      // Only the exact staging directory of an in-flight extraction may be
+      // excluded from quota accounting. Any other `.cli2mcp-extract-stage-*`
+      // entry is ordinary content: counting it (and evicting it when over
+      // budget) prevents a downstream CLI from hiding data behind a
+      // stage-shaped name.
+      if (isExtractStageName(ent.name) && isActiveStageFn(childAbs)) continue;
       // Visibility policy (allow_hidden_files) only affects what the agent
       // sees via list/read/stat — NOT what counts against disk quota. A
       // downstream CLI filling the disk through `.cache/artifact` would
@@ -371,8 +391,6 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
       // A vanished entry cannot consume quota, so we skip ENOENT and continue
       // to fail closed on every other error — refusing to act on a partial
       // inventory.
-      const childRel = rel === "." ? ent.name : `${rel}${sep}${ent.name}`;
-      const childAbs = `${abs}${sep}${ent.name}`;
       let st;
       try {
         st = lstatFn(childAbs);
@@ -493,7 +511,7 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
  * Skipping hidden files here would let `.cache/artifact` style writes
  * silently inflate the workspace beyond the configured budget.
  */
-export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstatSync } = {}) {
+export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstatSync, isActiveStageFn = isActiveExtractStage } = {}) {
   const result = { files: 0, totalBytes: 0, maxFiles: runtime.maxFiles, maxTotalBytes: runtime.maxTotalBytes, ttlSeconds: runtime.ttlSeconds, cleanupPolicy: runtime.cleanupPolicy, permissionErrors: [] };
   if (!runtime.root) return result;
   const stack = [runtime.root];
@@ -512,8 +530,12 @@ export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstat
       );
     }
     for (const ent of ents) {
-      if (isExtractInternal(ent.name)) continue;
       const childAbs = `${abs}${sep}${ent.name}`;
+      // Same exemption rule as enforceQuotas: marker bookkeeping files never
+      // count, and only the exact in-flight staging directory is skipped.
+      // Every other stage-shaped entry is real workspace consumption.
+      if (isExtractMarker(ent.name)) continue;
+      if (isExtractStageName(ent.name) && isActiveStageFn(childAbs)) continue;
       // A vanished entry between readdir and lstat cannot consume quota
       // (the downstream CLI produced/rotated output mid-walk), so we skip
       // ENOENT and keep failing closed on every other error to avoid
