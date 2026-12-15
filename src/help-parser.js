@@ -173,8 +173,43 @@ function inferUsagePositionals(helpText, commandPath = []) {
   return positionals;
 }
 
+// Convert the common Typer/Rich Options/Arguments panels to the same
+// layout consumed by the plain argparse/cobra parser. No guessing from prose.
+function normalizeSchemaHelp(helpText) {
+  let panel = null;
+  return helpText.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").split(/\r?\n/).map(raw => {
+    const heading = /^\s*╭─+\s*(Options|Arguments)\b.*╮\s*$/i.exec(raw);
+    if (heading) {
+      panel = heading[1].toLowerCase();
+      return panel === "options" ? "Options:" : "Positional arguments:";
+    }
+    if (/^\s*╭/.test(raw)) {
+      panel = null;
+      return "Section:";
+    }
+    if (/^\s*╰/.test(raw)) {
+      panel = null;
+      return "Section:";
+    }
+    if (!panel) return raw;
+    const row = /^\s*│(.*)│\s*$/.exec(raw);
+    if (!row) return raw;
+    let body = row[1].trim();
+    const required = /^\*\s+/.test(body);
+    if (required) body = body.replace(/^\*\s+/, "");
+    if (panel === "options" && /^--?[A-Za-z]/.test(body)) {
+      const cols = body.split(/\s{2,}/);
+      let spec = cols.shift();
+      while (cols.length && /^--?[A-Za-z][\w-]*$/.test(cols[0])) spec += ", " + cols.shift();
+      if (cols.length > 1 && /^(?:[A-Z][A-Z0-9_]*|\[[^\]]+\])$/.test(cols[0])) spec += " " + cols.shift();
+      return "  " + spec + (cols.length ? "  " + cols.join(" ") : "") + (required ? "  [required]" : "");
+    }
+    return "      " + body + (required ? " [required]" : "");
+  });
+}
+
 export function parseSubcommandSchema(helpText, commandPath = []) {
-  const lines = helpText.split(/\r?\n/);
+  const lines = normalizeSchemaHelp(helpText);
   const positionals = [];
   const flags = [];
 
@@ -184,12 +219,15 @@ export function parseSubcommandSchema(helpText, commandPath = []) {
 
   const flush = () => {
     if (!cur) return;
-    const desc = curDescLines.join(" ").replace(/\s+/g, " ").trim();
+    const full = [cur.description, ...curDescLines].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    const desc = full.replace(/\s*\[(?:required|mcp-confirm-token)\]\s*/gi, " ").trim();
     if (section === "positional") {
       cur.description = desc;
       positionals.push(cur);
     } else if (section === "options") {
       cur.description = desc;
+      if (/\[required\]/i.test(full)) cur.required = true;
+      if (/\[mcp-confirm-token\]/i.test(full)) cur.confirmationToken = true;
       flags.push(cur);
     }
     cur = null;
@@ -289,7 +327,8 @@ export function parseSubcommandSchema(helpText, commandPath = []) {
 
     // Continuation line for current entry's description (indented further or just text)
     if (cur && /^\s{4,}\S/.test(stripped)) {
-      curDescLines.push(stripped.trim());
+      const continuation = stripped.trim();
+      if (!/^\[default:.*\]$/i.test(continuation)) curDescLines.push(continuation);
     } else if (cur && stripped && !/^(\s{2,})(-|--)/.test(stripped)) {
       // Treat as description line if we're in the middle of reading an entry
       // and this isn't a new flag/positional
@@ -335,7 +374,8 @@ export function toInputSchema(shape) {
       description: shape.positionals.map(p => `${p.name}${p.variadic ? "..." : ""}: ${p.description}`).join("; "),
     };
   }
-  return { type: "object", properties, additionalProperties: false };
+  const required = shape.flags.filter(flag => flag.required).map(flag => flag.long);
+  return { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false };
 }
 
 /**
@@ -346,6 +386,18 @@ export function toInputSchema(shape) {
  *   - Unknown keys (defensive) are ignored.
  */
 export function buildArgv(shape, args) {
+  const missing = shape.flags.filter(flag => {
+    const value = args[flag.long];
+    return flag.required && (value == null || (typeof value === "string" && !value.trim()) || (Array.isArray(value) && !value.length));
+  }).map(flag => flag.long);
+  if (missing.length) throw new Error("Missing required parameters: " + missing.join(", ") + ".");
+  for (const flag of shape.flags) {
+    if (!flag.confirmationToken || !(flag.long in args)) continue;
+    const value = args[flag.long];
+    if (typeof value !== "string" || !value.trim() || /^(?:true|false)$/i.test(value.trim())) {
+      throw new Error(flag.long + " must be the nonempty token returned by preview after approval; omit it for the first call.");
+    }
+  }
   const argv = [];
   for (const flag of shape.flags) {
     if (!(flag.long in args)) continue;
@@ -504,12 +556,16 @@ export async function discoverTools(baseCmd, subcommands = null, options = {}) {
     }
 
     const shape = parseSubcommandSchema(helpText, commandPath);
-    const firstLine = helpText.split(/\r?\n/).find(l => l.trim() && !l.startsWith("usage:")) || `${baseCmd} ${commandPath.join(" ")}`;
+    const summary = normalizeSchemaHelp(helpText).find(line => {
+      const t = line.trim();
+      return t && !/^(Usage:|Options:|Flags:|Section:|Positional arguments:|Commands:|--?|[│╭╰])/i.test(t);
+    });
+    const fallback = `${baseCmd} ${commandPath.join(" ")}` + (commandPath.length > 0
+      ? ` Use the help tool with commandPath=[${commandPath.map(v => JSON.stringify(v)).join(", ")}] for the full schema.`
+      : " Use the help tool for the full schema.");
     out.push({
       name: toolNameForPath(base, commandPath),
-      description: firstLine.trim() + (commandPath.length > 0
-        ? ` Use the help tool with commandPath=[${commandPath.map(v => JSON.stringify(v)).join(", ")}] for the full schema.`
-        : " Use the help tool for the full schema."),
+      description: summary?.trim() || fallback,
       inputSchema: toInputSchema(shape),
       dispatch: { commandPath, shape },
     });
