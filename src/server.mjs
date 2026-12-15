@@ -910,7 +910,11 @@ function createServer() {
           ? tool.dispatch.commandPath
           : (tool.dispatch.subcommand ? [tool.dispatch.subcommand] : []);
         if (commandPath.length > 0) argv.push(...commandPath);
-        argv.push(...buildArgv(tool.dispatch.shape, callArgs));
+        try {
+          argv.push(...buildArgv(tool.dispatch.shape, callArgs));
+        } catch (error) {
+          return { content: [{ type: "text", text: error.message }], isError: true };
+        }
         const startedAt = process.hrtime.bigint();
         let r;
         try {
