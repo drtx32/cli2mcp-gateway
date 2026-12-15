@@ -29,7 +29,11 @@ import {
   quotaStats,
   resolveWorkspaceConfig,
 } from "../src/workspace.mjs";
-import { isActiveExtractStage } from "../src/workspace-extract.mjs";
+import {
+  activateExtractStage,
+  deactivateExtractStage,
+  isActiveExtractStage,
+} from "../src/workspace-extract.mjs";
 
 const linux = { skip: process.platform !== "linux" };
 
@@ -48,10 +52,21 @@ function makeZip(root, filename, entries) {
   const p = spawnSync("python3", ["-I", "-c", `
 import json, sys, zipfile
 target, raw = sys.argv[1:]
-for name, data in json.loads(raw):
-    with zipfile.ZipFile(target, 'a', compression=zipfile.ZIP_DEFLATED) as f:
+with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as f:
+    for name, data in json.loads(raw):
         f.writestr(zipfile.ZipInfo(name, date_time=(2000, 1, 1, 0, 0, 0)), data)
-`, join(root, filename), JSON.stringify(entries)], { encoding: "utf8" });
+`, join(root, filename), JSON.stringify(entries)], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(p.status, 0, p.stderr || p.error?.message);
+}
+
+function makeBulkZip(root, filename, count) {
+  const p = spawnSync("python3", ["-I", "-c", `
+import sys, zipfile
+target, count = sys.argv[1], int(sys.argv[2])
+with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as f:
+    for i in range(count):
+        f.writestr(zipfile.ZipInfo("f%d.txt" % i, date_time=(2000, 1, 1, 0, 0, 0)), "z" * 64)
+`, join(root, filename), String(count)], { encoding: "utf8" });
   assert.equal(p.status, 0, p.stderr || p.error?.message);
 }
 
@@ -88,8 +103,11 @@ test("P1: enforceQuotas evicts content hidden in non-active stage-shaped entries
 
 test("P1: only the exact active staging directory is exempt", async t => {
   const { root, runtime } = setup(t, { max_files: 1, cleanup_policy: "oldest_first" });
-  const activeDir = join(root, ".cli2mcp-extract-stage-active");
-  const otherDir = join(root, ".cli2mcp-extract-stage-other");
+  // Use runtime.root (already canonicalised) so the registered path is byte
+  // identical to what quota traversal builds — this matters on platforms
+  // where mkdtemp's path crosses a symlink (e.g. macOS /var → /private/var).
+  const activeDir = join(runtime.root, ".cli2mcp-extract-stage-active");
+  const otherDir = join(runtime.root, ".cli2mcp-extract-stage-other");
   mkdirSync(activeDir);
   mkdirSync(otherDir);
   writeFileSync(join(activeDir, "in-progress.bin"), "a".repeat(1_000));
@@ -99,16 +117,27 @@ test("P1: only the exact active staging directory is exempt", async t => {
   utimesSync(join(otherDir, "old-a.bin"), old, old);
   utimesSync(join(otherDir, "old-b.bin"), old, old);
 
-  const isActiveStageFn = p => resolve(p) === resolve(activeDir);
-  const stats = await quotaStats(runtime, { isActiveStageFn });
-  assert.equal(stats.files, 2, "active staging contents are exempt; the other stage dir still counts");
+  // Exercise the same registration API extractArchive uses for a live
+  // extraction, rather than a test-only predicate.
+  activateExtractStage(activeDir);
+  t.after(() => deactivateExtractStage(activeDir));
+  try {
+    const stats = await quotaStats(runtime);
+    assert.equal(stats.files, 2, "active staging contents are exempt; the other stage dir still counts");
 
-  const out = await enforceQuotas(runtime, { isActiveStageFn });
-  assert.equal(out.deleted, 1, "enforcement evicts only the non-active stage-shaped content");
-  assert.ok(existsSync(join(activeDir, "in-progress.bin")),
-    "the exact active staging directory must never be evicted");
-  assert.equal(existsSync(join(otherDir, "old-a.bin")), false,
-    "non-active stage-shaped content is evicted when over budget");
+    const out = await enforceQuotas(runtime);
+    assert.equal(out.deleted, 1, "enforcement evicts only the non-active stage-shaped content");
+    assert.ok(existsSync(join(activeDir, "in-progress.bin")),
+      "the exact active staging directory must never be evicted");
+    assert.equal(existsSync(join(otherDir, "old-a.bin")), false,
+      "non-active stage-shaped content is evicted when over budget");
+  } finally {
+    deactivateExtractStage(activeDir);
+  }
+
+  // After the stage is deactivated the same directory is ordinary content.
+  const after = await quotaStats(runtime);
+  assert.equal(after.files, 2, "deactivated stage content counts toward quota again");
 });
 
 test("P1: no stage directory is exempt unless an extraction is actually running", () => {
@@ -132,4 +161,54 @@ test("P1: a legitimate extraction still publishes and counts toward quota", linu
 
   const leftovers = readdirSync(root).filter(n => n.toLowerCase().startsWith(".cli2mcp-extract-stage-"));
   assert.deepEqual(leftovers, [], "no staging directory may leak after a successful extraction");
+});
+
+
+test("P1: quota ops run during a real extraction exclude the live staging tree", linux, async t => {
+  const { runtime } = setup(t, { max_files: 10_000, max_total_bytes: 64 * 1024 * 1024 });
+  makeBulkZip(runtime.root, "bulk.zip", 3_000);
+  const outDir = join(runtime.root, "published");
+
+  let settled = false;
+  let failed = null;
+  const pending = callWorkspace(runtime, {
+    subcommand: "extract", path: "bulk.zip", destination: "published",
+  }).then(
+    () => { settled = true; },
+    err => { settled = true; failed = err; },
+  );
+
+  let observedActive = false;
+  let samples = 0;
+  try {
+    while (!settled) {
+      const stageName = readdirSync(runtime.root)
+        .find(n => n.toLowerCase().startsWith(".cli2mcp-extract-stage-"));
+      if (stageName) {
+        const stageAbs = join(runtime.root, stageName);
+        if (isActiveExtractStage(stageAbs)) {
+          observedActive = true;
+          const outBefore = existsSync(outDir);
+          const stats = await quotaStats(runtime);
+          const outAfter = existsSync(outDir);
+          // Only trust a sample where the destination has not been published
+          // yet, so the only counted entry is the source archive itself.
+          if (!outBefore && !outAfter) {
+            samples += 1;
+            assert.equal(stats.files, 1,
+              "live staging contents must not be counted; only bulk.zip should appear");
+          }
+        }
+      }
+      await new Promise(r => setImmediate(r));
+    }
+    await pending;
+  } finally {
+    if (failed) throw failed;
+  }
+
+  assert.equal(failed, null, `extraction must succeed: ${failed?.message || ""}`);
+  assert.ok(observedActive, "test must observe the registered live staging directory");
+  assert.ok(samples > 0, "test must sample quotaStats while the extraction is in flight");
+  assert.ok(existsSync(join(outDir, "f0.txt")), "extraction must still publish its output");
 });

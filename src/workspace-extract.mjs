@@ -34,6 +34,17 @@ export function isActiveExtractStage(absPath) {
   return activeStagePaths.has(absPath);
 }
 
+// Registering the exact absolute staging path is what makes a live extraction
+// exempt from quota accounting. extractArchive owns this lifecycle; tests use
+// the same functions so they exercise the production path, not a mock.
+export function activateExtractStage(absPath) {
+  activeStagePaths.add(absPath);
+}
+
+export function deactivateExtractStage(absPath) {
+  activeStagePaths.delete(absPath);
+}
+
 export async function extractArchive(runtime, args, getBudget) {
   if (!runtime.allowExtract) throw new Error("workspace: extract is disabled");
   if (process.platform !== "linux") throw new Error("workspace: extract requires Linux");
@@ -44,7 +55,7 @@ export async function extractArchive(runtime, args, getBudget) {
   const stage = STAGE_PREFIX + randomUUID().replaceAll("-", "");
   const stagePath = join(runtime.root, stage);
   active.add(runtime.root);
-  activeStagePaths.add(stagePath);
+  activateExtractStage(stagePath);
   try {
     const usage = await getBudget();
     const maxFiles = runtime.maxFiles - usage.files;
@@ -74,7 +85,7 @@ export async function extractArchive(runtime, args, getBudget) {
   } finally {
     try { await rm(stagePath, { recursive: true, force: true }); }
     finally {
-      activeStagePaths.delete(stagePath);
+      deactivateExtractStage(stagePath);
       active.delete(runtime.root);
     }
   }

@@ -341,7 +341,7 @@ const CLEANUP_POLICIES = new Set(["oldest_first", "largest_first", "none"]);
  *
  * @returns {Promise<{deleted: number, bytesReclaimed: number}>}
  */
-export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = readdir, lstatFn = lstatSync, isActiveStageFn = isActiveExtractStage } = {}) {
+export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = readdir, lstatFn = lstatSync } = {}) {
   if (!runtime.root) return { deleted: 0, bytesReclaimed: 0, permissionErrors: [] };
   // Collect every file under the root. We use lstat so symlinks aren't
   // followed into the budget — a symlink to a 1GB file shouldn't push us
@@ -381,7 +381,7 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
       // entry is ordinary content: counting it (and evicting it when over
       // budget) prevents a downstream CLI from hiding data behind a
       // stage-shaped name.
-      if (isExtractStageName(ent.name) && isActiveStageFn(childAbs)) continue;
+      if (isExtractStageName(ent.name) && isActiveExtractStage(childAbs)) continue;
       // Visibility policy (allow_hidden_files) only affects what the agent
       // sees via list/read/stat — NOT what counts against disk quota. A
       // downstream CLI filling the disk through `.cache/artifact` would
@@ -511,7 +511,7 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
  * Skipping hidden files here would let `.cache/artifact` style writes
  * silently inflate the workspace beyond the configured budget.
  */
-export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstatSync, isActiveStageFn = isActiveExtractStage } = {}) {
+export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstatSync } = {}) {
   const result = { files: 0, totalBytes: 0, maxFiles: runtime.maxFiles, maxTotalBytes: runtime.maxTotalBytes, ttlSeconds: runtime.ttlSeconds, cleanupPolicy: runtime.cleanupPolicy, permissionErrors: [] };
   if (!runtime.root) return result;
   const stack = [runtime.root];
@@ -535,7 +535,7 @@ export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstat
       // count, and only the exact in-flight staging directory is skipped.
       // Every other stage-shaped entry is real workspace consumption.
       if (isExtractMarker(ent.name)) continue;
-      if (isExtractStageName(ent.name) && isActiveStageFn(childAbs)) continue;
+      if (isExtractStageName(ent.name) && isActiveExtractStage(childAbs)) continue;
       // A vanished entry between readdir and lstat cannot consume quota
       // (the downstream CLI produced/rotated output mid-walk), so we skip
       // ENOENT and keep failing closed on every other error to avoid
