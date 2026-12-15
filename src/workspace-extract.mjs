@@ -8,11 +8,41 @@ import { fileURLToPath } from "node:url";
 export const EXTRACT_MARKER = ".cli2mcp-extract-marker";
 const STAGE_PREFIX = ".cli2mcp-extract-stage-";
 const active = new Set();
+// Absolute paths of staging directories that belong to an extraction running
+// right now. Quota accounting may exempt ONLY these exact directories; every
+// other `.cli2mcp-extract-stage-*` entry is ordinary workspace content and
+// must be counted (or evicted) like anything else. Without this distinction a
+// downstream CLI could hide arbitrary data behind a stage-shaped name.
+const activeStagePaths = new Set();
 const helper = fileURLToPath(new URL("./workspace-extract.py", import.meta.url));
 
 export function isExtractInternal(name) {
   const lower = name.toLowerCase();
   return lower === EXTRACT_MARKER || lower.startsWith(STAGE_PREFIX);
+}
+
+export function isExtractMarker(name) {
+  return name.toLowerCase() === EXTRACT_MARKER;
+}
+
+export function isExtractStageName(name) {
+  return name.toLowerCase().startsWith(STAGE_PREFIX);
+}
+
+/** True only for the exact staging directory of an in-flight extraction. */
+export function isActiveExtractStage(absPath) {
+  return activeStagePaths.has(absPath);
+}
+
+// Registering the exact absolute staging path is what makes a live extraction
+// exempt from quota accounting. extractArchive owns this lifecycle; tests use
+// the same functions so they exercise the production path, not a mock.
+export function activateExtractStage(absPath) {
+  activeStagePaths.add(absPath);
+}
+
+export function deactivateExtractStage(absPath) {
+  activeStagePaths.delete(absPath);
 }
 
 export async function extractArchive(runtime, args, getBudget) {
@@ -22,8 +52,10 @@ export async function extractArchive(runtime, args, getBudget) {
     throw new Error("workspace: extract requires relative path and destination");
   }
   if (active.has(runtime.root)) throw new Error("workspace: another extraction is in progress");
-  active.add(runtime.root);
   const stage = STAGE_PREFIX + randomUUID().replaceAll("-", "");
+  const stagePath = join(runtime.root, stage);
+  active.add(runtime.root);
+  activateExtractStage(stagePath);
   try {
     const usage = await getBudget();
     const maxFiles = runtime.maxFiles - usage.files;
@@ -51,8 +83,11 @@ export async function extractArchive(runtime, args, getBudget) {
       child.stdin.end(JSON.stringify(config));
     });
   } finally {
-    try { await rm(join(runtime.root, stage), { recursive: true, force: true }); }
-    finally { active.delete(runtime.root); }
+    try { await rm(stagePath, { recursive: true, force: true }); }
+    finally {
+      deactivateExtractStage(stagePath);
+      active.delete(runtime.root);
+    }
   }
 }
 
