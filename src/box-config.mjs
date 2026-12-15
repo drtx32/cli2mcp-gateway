@@ -233,6 +233,18 @@ const NamingSchema = z.object({
   auto_unwrap_single_service: z.boolean().optional().default(false),
 }).optional().default({});
 
+const BearerToolList = z.array(z.string().regex(/^[a-zA-Z0-9_.-]{1,128}$/)).min(1).max(256).refine(tools => new Set(tools).size === tools.length, "profile has duplicate tools");
+const BearerProfileSchema = z.union([
+  BearerToolList,
+  z.object({
+    tools: BearerToolList,
+    commands: z.record(z.string(), z.array(z.object({
+      path: z.array(z.string()),
+      args: z.array(z.string().nullable()).optional(),
+    }).strict())),
+  }).strict(),
+]);
+
 const BoxSchema = z.object({
   name: z.string().min(1),
   version: z.string().optional(),
@@ -258,6 +270,8 @@ const BoxSchema = z.object({
     token: z.string().optional(),                  // inline (dev)
     env_file: z.union([EnvFileEntry, z.array(EnvFileEntry)]).optional(),
     env_var: z.string().optional().default("MCP_TOKEN"),
+    bearer_policies_file: z.string().min(1).optional(),
+    bearer_profiles: z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), BearerProfileSchema).optional(),
   }).optional().default({}),
 
   cors: z.object({
@@ -398,6 +412,12 @@ export function loadBoxConfig(configPath, opts = {}) {
     const merged = resolveEnvFiles(svc.env_file, basePath);
     svc.env = { ...merged, ...(svc.env || {}) };
   }
+  if (expanded.auth?.bearer_policies_file && (expanded.auth.env_file || expanded.auth.token)) {
+    throw new Error("auth.bearer_policies_file cannot be combined with auth.env_file or auth.token; import any legacy token into the policy file first");
+  }
+  if (expanded.auth?.bearer_profiles && !expanded.auth.bearer_policies_file) {
+    throw new Error("auth.bearer_profiles requires auth.bearer_policies_file");
+  }
   if (expanded.auth?.env_file) {
     const merged = resolveEnvFiles(expanded.auth.env_file, basePath);
     // env_var is the key inside merged that holds the token. Defaults to MCP_TOKEN.
@@ -407,6 +427,10 @@ export function loadBoxConfig(configPath, opts = {}) {
     if (!expanded.auth.token && expanded.auth.mode === "bearer" && process.env[varName]) {
       expanded.auth.token = process.env[varName];
     }
+  }
+
+  if (expanded.auth?.bearer_policies_file) {
+    expanded.auth.bearer_policies_file = resolve(basePath, expanded.auth.bearer_policies_file);
   }
 
   // 4. Validate via zod.

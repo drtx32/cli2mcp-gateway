@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createToken, tokenCreateUsage } from "./token-cli.mjs";
 import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { instanceStderrFile, instanceStdoutFile } from "./runtime/paths.mjs";
 import { callRuntime } from "./runtime/client.mjs";
@@ -7,29 +8,60 @@ import { callRuntime } from "./runtime/client.mjs";
 const args = process.argv.slice(2);
 const command = args[0];
 
+const publicHelp = {
+  box: ["Usage: cli2mcp-gateway box <command> [options]", "", "Commands:", "  up          Start or update an instance from YAML", "  list        List instances", "  start       Start an instance", "  stop        Stop an instance", "  restart     Restart an instance", "  logs        Read instance logs"],
+  "box up": ["Usage: cli2mcp-gateway box up --config-file FILE", "", "Options:", "  --config-file FILE   Box YAML (required; --config is an alias)"],
+  "box list": ["Usage: cli2mcp-gateway box list", "", "List daemon-managed instances as JSON."],
+  "box start": ["Usage: cli2mcp-gateway box start NAME|ID", "", "Start an existing instance."],
+  "box stop": ["Usage: cli2mcp-gateway box stop NAME|ID", "", "Stop an instance without removing its configuration."],
+  "box restart": ["Usage: cli2mcp-gateway box restart NAME|ID", "", "Restart an existing instance."],
+  "box logs": ["Usage: cli2mcp-gateway box logs NAME|ID [options]", "", "Options:", "  --tail N    Number of lines to show (default: 100)", "  --follow    Stream new logs"],
+  config: ["Usage: cli2mcp-gateway config <command> [options]", "", "Commands:", "  check   Validate box YAML", "  list    Show a box configuration summary"],
+  "config check": ["Usage: cli2mcp-gateway config check --config-file FILE", "", "Options:", "  --config-file FILE   Box YAML (required; --config is an alias)", "  --env-dir DIR        Base directory for env files"],
+  "config list": ["Usage: cli2mcp-gateway config list --config-file FILE", "", "Options:", "  --config-file FILE   Box YAML (required; --config is an alias)", "  --env-dir DIR        Base directory for env files"],
+  token: ["Usage: cli2mcp-gateway token <command> [options]", "", "Commands:", "  create   Create a scoped Bearer token"],
+  "token create": [tokenCreateUsage],
+  serve: ["Usage: cli2mcp-gateway serve [options]", "", "Options:", "  --config-file FILE   Box YAML (--config is an alias)", "  --http               Use Streamable HTTP", "  --stdio              Use standard I/O", "  --env-dir DIR        Base directory for env files"],
+};
+const legacyHelp = {
+  list: "list", create:"create --name NAME --config FILE [--start]", get:"get ID",
+  start:"start ID", stop:"stop ID", restart:"restart ID", update:"update ID --config FILE",
+  rename:"rename ID NAME", delete:"delete ID", logs:"logs ID [--tail N] [--follow]",
+};
+
 function usage() {
-  console.log(`Usage:
-  cli2mcp-gateway serve [--config-file FILE] [--http|--stdio]
-  cli2mcp-gateway config check|list --config-file FILE
-  cli2mcp-gateway box up --config-file FILE
-  cli2mcp-gateway box list
-  cli2mcp-gateway box logs NAME|ID [--tail N] [--follow]
-  cli2mcp-gateway box start|stop|restart NAME|ID
+  console.log(`Usage: cli2mcp-gateway <command> [options]
 
-Legacy aliases:
-  cli2mcp-gateway list
-  cli2mcp-gateway create --name NAME --config FILE [--start]
-  cli2mcp-gateway get <id>
-  cli2mcp-gateway start|stop|restart <id>
-  cli2mcp-gateway update <id> --config FILE
-  cli2mcp-gateway rename <id> <name>
-  cli2mcp-gateway delete <id>
-  cli2mcp-gateway logs <id> [--tail N] [--follow]
+Commands:
+  box      Manage gateway instances
+  config   Check or inspect a box configuration
+  token    Create scoped Bearer tokens
+  serve    Run a gateway in the foreground
 
-serve is the foreground server mode. The other commands manage local
-HTTP gateway instances through the runtime daemon.
+Help:
+  cli2mcp-gateway <command> [subcommand] --help
+  cli2mcp-gateway help response-mode
+  cli2mcp-gateway help legacy
 
-For a CLI service in tool_mode: dual / triple (or legacy CLI_DUAL_TOOL_MODE),
+MCP responseMode (Gateway-only):
+  In dual / triple tool_mode the synthetic _run MCP tool accepts a Gateway-only responseMode argument.
+  It is not a CLI flag and is never forwarded to the wrapped command.
+  See the _run tool description and input schema, or run: cli2mcp-gateway help response-mode
+  The wrapped CLI's own --help continues to describe its commandPath/args only.`);
+}
+
+function showHelp(topic) {
+  if (!topic) { usage(); return; }
+  if (Object.hasOwn(publicHelp, topic)) {
+    console.log([...publicHelp[topic], "", "  -h, --help   Show help"].join("\n"));
+    return;
+  }
+  if (Object.hasOwn(legacyHelp,topic)) {
+    console.log("Usage: cli2mcp-gateway " + legacyHelp[topic] + "\n\nThis legacy form remains supported. See: cli2mcp-gateway help legacy");
+    return;
+  }
+  if (topic === "response-mode") {
+    console.log(`For a CLI service in tool_mode: dual / triple (or legacy CLI_DUAL_TOOL_MODE),
 the synthetic _run MCP tool accepts a Gateway-only responseMode argument:
   Prefer structured for expected JSON (e.g. --output json / --format json / --with-content when JSON is expected), text for plain text, and mcp for known native envelopes.
   auto uses per-service auto_json selection or legacy compatibility; with auto_json off, select structured when JSON fields are needed.
@@ -37,6 +69,21 @@ the synthetic _run MCP tool accepts a Gateway-only responseMode argument:
 It is not a CLI flag and is never forwarded to the wrapped command. See the
 _run tool description and input schema for exact result/error semantics.
 The wrapped CLI's own --help continues to describe its commandPath/args only.`);
+    return;
+  }
+  if (topic === "legacy") {
+    console.log(`Legacy aliases (still supported):
+  cli2mcp-gateway list
+  cli2mcp-gateway create --name NAME --config FILE [--start]
+  cli2mcp-gateway get <id>
+  cli2mcp-gateway start|stop|restart <id>
+  cli2mcp-gateway update <id> --config FILE
+  cli2mcp-gateway rename <id> <name>
+  cli2mcp-gateway delete <id>
+  cli2mcp-gateway logs <id> [--tail N] [--follow]`);
+    return;
+  }
+  throw Error("Unknown help topic: " + topic);
 }
 
 function option(name, fallback = undefined, argv = args) {
@@ -101,6 +148,24 @@ async function run() {
     return;
   }
 
+  if (command === "help") {
+    showHelp(args.slice(1).join(" "));
+    return;
+  }
+  if (Object.hasOwn(publicHelp, command) || Object.hasOwn(legacyHelp, command)) {
+    const grouped = ["box","config","token"].includes(command);
+    const helpAt = args.findIndex(arg => arg === "--help" || arg === "-h");
+    if ((grouped && args.length === 1) || helpAt > 0) {
+      showHelp(grouped && helpAt > 1 ? command + " " + args[1] : command);
+      return;
+    }
+  }
+  if (command === "token") {
+    if (!args[1] || ["--help","-h"].includes(args[1])) { console.log(tokenCreateUsage); return; }
+    if (args[1] !== "create") throw Error("Unknown token subcommand: " + args[1]);
+    await createToken(args.slice(2));
+    return;
+  }
   if (command === "config") {
     const subcommand = args[1];
     const rest = subcommand?.startsWith("-") ? args.slice(1) : args.slice(2);
