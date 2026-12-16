@@ -3,12 +3,14 @@ import { resolve } from "node:path";
 import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { instanceStderrFile, instanceStdoutFile } from "./runtime/paths.mjs";
 import { callRuntime } from "./runtime/client.mjs";
+import { gatewayVersion } from "./version.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
 
 function usage() {
   console.log(`Usage:
+  cli2mcp-gateway --version
   cli2mcp-gateway serve [--config-file FILE] [--http|--stdio]
   cli2mcp-gateway config check|list --config-file FILE
   cli2mcp-gateway box up --config-file FILE
@@ -98,6 +100,11 @@ async function followLogs(id, count) {
 async function run() {
   if (!command || command === "--help" || command === "-h") {
     usage();
+    return;
+  }
+
+  if (command === "--version" && args.length === 1) {
+    console.log(gatewayVersion);
     return;
   }
 

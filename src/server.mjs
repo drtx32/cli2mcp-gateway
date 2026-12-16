@@ -16,6 +16,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { gatewayVersion } from "./version.mjs";
 import { isValidOAuthClientName, openOAuthClientStore } from "./oauth-client-store.mjs";
 import express from "express";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -778,7 +779,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
 
 function createServer() {
   const server = new Server(
-    { name: "cli2mcp-gateway", version: "1.0.0" },
+    { name: "cli2mcp-gateway", version: gatewayVersion },
     { capabilities: { tools: {} } },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
