@@ -18,7 +18,8 @@ import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
-import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { writeFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { parseMcpEnvelope } from "./_aggregate-helpers.mjs";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 
@@ -162,6 +163,10 @@ test("mcp-http service: tools/call round-trips through gateway", async () => {
     if (initRes.status !== 200) {
       throw new Error(`initialize failed: status=${initRes.status} body=${initRes.body}`);
     }
+    const { version } = JSON.parse(readFileSync(resolve(projectRoot, "package.json"), "utf8"));
+    assert.deepEqual(parseMcpEnvelope(initRes.body).result.serverInfo, {
+      name: "cli2mcp-gateway", version,
+    });
     const sessionId = initRes.headers["mcp-session-id"];
     assert.ok(sessionId, "gateway should return mcp-session-id");
 

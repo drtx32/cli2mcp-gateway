@@ -170,6 +170,9 @@ test("CLI stdio exposes opt-in extract and returns a readable MCP result", { ...
   t.after(() => client.close());
   try { await client.connect(transport); }
   catch (err) { throw new Error(stderr || err.message, { cause: err }); }
+  const { readFileSync } = await import("node:fs");
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.deepEqual(client.getServerVersion(), { name: "cli2mcp-gateway", version });
   const { tools } = await client.listTools();
   const tool = tools.find(item => item.name.endsWith("_workspace"));
   assert.ok(tool.inputSchema.properties.subcommand.enum.includes("extract"));
