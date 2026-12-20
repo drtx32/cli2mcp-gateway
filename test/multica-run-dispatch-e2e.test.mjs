@@ -310,9 +310,17 @@ test("dual-mode _run exposes the same responseMode wire contract without workspa
   const port = await freePort();
   const command = resolve(dir, "fixture");
   const token = "dual-response-fixture-token";
+  const resourceLink = {
+    type: "resource_link", name: "", title: "Display label", uri: "file:///index",
+    _meta: { "example/source": "fixture" },
+  };
+  const malformedLink = { ...resourceLink, annotations: { priority: 2 } };
+  const envelope = (block) => JSON.stringify({ isMcpEnvelope: true, result: { content: [block] } });
   writeFileSync(command, `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args.includes("--help")) process.stdout.write("Usage: fixture <subcommand>\\n");
+else if (args[0] === "link") process.stdout.write(${JSON.stringify(envelope(resourceLink))});
+else if (args[0] === "malformed-link") process.stdout.write(${JSON.stringify(envelope(malformedLink))});
 else process.stdout.write(JSON.stringify({ content: "business key", value: "large enough" }));
 `, "utf8");
   chmodSync(command, 0o755);
@@ -336,6 +344,17 @@ else process.stdout.write(JSON.stringify({ content: "business key", value: "larg
       });
       assert.deepEqual(result.result.structuredContent, { data: { content: "business key", value: "large enough" } });
       assert.equal(result.result.content[0].text, '{"content":"business key","value":"large enough"}');
+      const valid = await callTool("fixture_run", {
+        commandPath: ["link"], args: [], responseMode: "mcp",
+      });
+      assert.deepEqual(valid.result.content, [resourceLink]);
+      assert.equal(valid.result.isError, false);
+      const invalid = await callTool("fixture_run", {
+        commandPath: ["malformed-link"], args: [], responseMode: "mcp",
+      });
+      assert.equal(invalid.result.isError, true);
+      assert.equal(invalid.result.structuredContent.error, "invalid_mcp_envelope");
+      assert.equal(invalid.result.structuredContent.stdout, envelope(malformedLink));
     });
   } finally {
     await gateway.stop();
