@@ -242,11 +242,11 @@ restarts; clients must complete authorization again after a restart.
 Use the same local YAML file for configuration checks and startup:
 
 ```bash
-cli2mcp-gateway config check --config-file ./box.yaml
+cli2mcp-gateway server config check --config-file ./box.yaml
 cli2mcp-gateway serve --config-file ./box.yaml    # foreground; transport from YAML
-cli2mcp-gateway box up --config-file ./box.yaml   # background; HTTP/SSE only
-cli2mcp-gateway box list
-cli2mcp-gateway box logs my-box
+cli2mcp-gateway server box up --config-file ./box.yaml   # background; HTTP/SSE only
+cli2mcp-gateway server box list
+cli2mcp-gateway server box logs my-box
 ```
 
 Use foreground or background, not both on the same port. `config check` loads

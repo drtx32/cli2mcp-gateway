@@ -19,9 +19,9 @@ export function parseGatewayOptions(args, keys) {
     help: values.help };
 }
 
-export function inspectConfig(command, options) {
+export function inspectConfig(command, options, prefix = "cli2mcp-gateway") {
   if (options.help) {
-    console.log("Usage: cli2mcp-gateway config check|list --config-file FILE [--env-dir DIR]");
+    console.log(`Usage: ${prefix} config check|list --config-file FILE [--env-dir DIR]`);
     return;
   }
   if (!["check", "list"].includes(command)) throw new Error(`unknown config subcommand: ${command ?? "(missing)"}`);
