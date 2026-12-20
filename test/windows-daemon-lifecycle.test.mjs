@@ -63,6 +63,9 @@ test("Windows logon task runs the disposable daemon and disables cleanly", {
     assert.equal((await run("autostart","disable")).enabled,false);
     assert.equal((await run("autostart","status")).enabled,false);
     assert.equal((await run("status")).running,false);
+  } catch (e) {
+    console.error("Windows logon acceptance failed:", e.message);
+    throw e;
   } finally {
     await run("autostart","disable").catch(()=>{});
     await run("stop").catch(()=>{});

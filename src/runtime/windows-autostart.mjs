@@ -14,9 +14,15 @@ const script = String.raw`$ErrorActionPreference='Stop'
 $c = [Console]::ReadLine() | ConvertFrom-Json
 $me = [Security.Principal.WindowsIdentity]::GetCurrent()
 $t = Get-ScheduledTask -TaskPath '\' -TaskName $c.name -ErrorAction SilentlyContinue
-if ($t -and ($t.Description -ne $c.marker -or 
-    $t.Principal.UserId -notin @($me.Name, $me.User.Value) -or $t.Principal.RunLevel -ne 'Limited')) {
-  throw 'Refusing to manage an unrelated scheduled task'
+if ($t) {
+  $owner = [string]$t.Principal.UserId
+  if ($owner -notmatch '^S-1-') {
+    try { $owner = ([Security.Principal.NTAccount]::new($owner)).Translate([Security.Principal.SecurityIdentifier]).Value }
+    catch { throw 'Cannot verify the scheduled task user' }
+  }
+  if ($t.Description -ne $c.marker -or $owner -ne $me.User.Value -or $t.Principal.RunLevel -ne 'Limited') {
+    throw 'Refusing to manage an unrelated scheduled task'
+  }
 }
 switch ($c.command) {
   'enable' {
