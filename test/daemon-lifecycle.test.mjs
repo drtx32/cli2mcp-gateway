@@ -13,8 +13,10 @@ const bin = fileURLToPath(new URL("../bin/cli2mcp-gateway.cjs", import.meta.url)
 
 test("server daemon help shows the explicit lifecycle and autostart", async () => {
   const r = await exec(process.execPath, [bin, "server", "daemon", "--help"]);
-  assert.match(r.stdout, /start\|stop\|restart\|status/);
-  assert.match(r.stdout, /autostart enable\|disable\|status/);
+  assert.match(r.stdout, /^Usage: cli2mcp-gateway server daemon /);
+  for (const action of ["start", "stop", "restart", "status", "autostart"]) {
+    assert.match(r.stdout, new RegExp("^  " + action + " {2,}\\S", "m"));
+  }
 });
 
 test("managed daemon uses a private socket and supports status/start/restart/stop", {
