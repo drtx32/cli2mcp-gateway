@@ -48,6 +48,7 @@ services:
     workspace: {path: ./second}
 transport: {type: http, host: 127.0.0.1, port: ${port}, path: /mcp}
 auth: {mode: bearer, token: ${token}}
+rate_limit: {rps: 100, burst: 100}
 `);
   const env = {
     CLI2MCP_TRANSFER_WORKSPACES: enabled ? "first,second" : "",
