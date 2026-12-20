@@ -510,8 +510,10 @@ On Linux, `server daemon autostart enable` registers the default non-root Box
 manager with systemd's user manager. Use `autostart status` or `autostart disable`
 to inspect or turn off the registration. Boot without user login requires
 linger configured by the administrator; the CLI does not change it. The
-managed daemon uses a private user Unix socket. The legacy runtime commands
-remain compatible for existing installations.
+managed daemon uses a private user Unix socket. On macOS, the same commands
+register a user LaunchAgent in the active GUI session. It starts at that user's
+login, not before login. Windows does not yet implement `server daemon`.
+The legacy runtime commands remain compatible for existing installations.
 
 `serve` remains the foreground entrypoint. For Windows-friendly background
 management, register HTTP boxes with the local runtime daemon:

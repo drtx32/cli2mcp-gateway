@@ -12,7 +12,7 @@ const HELP = `Usage:
 
 These commands manage the Box runtime, not standalone Gateway services.
 Stopping it also stops its Boxes. Starting it does not resume stopped Boxes.
-Autostart uses the Linux systemd user manager and never changes user linger.`;
+Autostart uses Linux systemd (never changes user linger) or macOS launchd (at user login).`;
 const UNIT = "cli2mcp-runtime.service";
 const SIGNATURE = "# Managed by cli2mcp-gateway server daemon\n";
 const emit = data => console.log(JSON.stringify(data, null, 2));
@@ -87,6 +87,119 @@ function managedUnit() {
     !process.env.CLI2MCP_RUNTIME_PORT && unitOwned(unitTarget());
 }
 
+
+const MAC_LABEL = "com.cli2mcp-gateway.runtime";
+const MAC_SIGNATURE = "<!-- Managed by cli2mcp-gateway server daemon -->\n";
+const PLIST_HEADER = '<?xml version="1.0" encoding="UTF-8"?>\n';
+
+function plistTarget() {
+  return join(homedir(), "Library", "LaunchAgents", MAC_LABEL + ".plist");
+}
+
+function plistOwned(path) {
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.uid !== process.getuid?.() ||
+        !readFileSync(path, "utf8").startsWith(PLIST_HEADER + MAC_SIGNATURE)) {
+      throw new Error("refusing to manage an unrelated LaunchAgent");
+    }
+    return true;
+  } catch (e) { if (e.code === "ENOENT") return false; throw e; }
+}
+
+function xml(value) {
+  if (/[\x00-\x1f\x7f]/.test(value)) throw new Error("invalid control character in LaunchAgent path");
+  return value.replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&apos;"})[ch]);
+}
+
+export function renderDaemonPlist(node, entry, runtimeHome) {
+  return PLIST_HEADER + MAC_SIGNATURE +
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+    '<plist version="1.0"><dict>\n' +
+    '<key>Label</key><string>' + MAC_LABEL + '</string>\n' +
+    '<key>ProgramArguments</key><array>' + [node, entry, "runtime-daemon"].map(arg => '<string>' + xml(arg) + '</string>').join("") + '</array>\n' +
+    '<key>EnvironmentVariables</key><dict><key>CLI2MCP_RUNTIME_UNIX</key><string>1</string><key>CLI2MCP_RUNTIME_HOME</key><string>' + xml(runtimeHome) + '</string></dict>\n' +
+    '<key>RunAtLoad</key><true/><key>Umask</key><integer>63</integer>\n' +
+    '</dict></plist>\n';
+}
+
+function launchctl(...args) {
+  return execFileSync("/bin/launchctl", args, {
+    encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 4 * 1024 * 1024,
+  }).trim();
+}
+const macDomain = () => "gui/" + process.getuid();
+const macService = () => macDomain() + "/" + MAC_LABEL;
+
+function macLoaded() {
+  try { launchctl("print", macService()); return true; }
+  catch (e) {
+    if (!/could not find service/i.test(String(e.stderr || ""))) throw e;
+    launchctl("print-disabled", macDomain()); // Also verify the user has a GUI login domain.
+    return false;
+  }
+}
+
+function macEnabled() {
+  const line = launchctl("print-disabled", macDomain()).split("\n")
+    .find(s => s.trim().startsWith('"' + MAC_LABEL + '"'));
+  return !line || /=>\s*(?:enabled|false)\b/.test(line);
+}
+
+function managedMac() {
+  return process.platform === "darwin" && !process.env.CLI2MCP_RUNTIME_HOME &&
+    !process.env.CLI2MCP_RUNTIME_PORT && plistOwned(plistTarget());
+}
+
+function macStart() {
+  if (macLoaded()) launchctl("kickstart", macService());
+  else launchctl("bootstrap", macDomain(), plistTarget());
+}
+
+async function autostartMac(action) {
+  if (!["enable", "disable", "status"].includes(action)) throw new Error(HELP);
+  const file = plistTarget();
+  const present = plistOwned(file);
+  if (action === "status") {
+    if (!present) { emit({ installed: false }); return; }
+    emit({ installed: true, enabled: macEnabled(), loaded: macLoaded() });
+    return;
+  }
+  if (action === "disable") {
+    if (present) {
+      launchctl("disable", macService());
+      if (macLoaded()) launchctl("bootout", macService());
+    }
+    emit({ enabled: false });
+    return;
+  }
+  const loaded = macLoaded();
+  const enabled = macEnabled();
+  if (!present && loaded) throw new Error("refusing to take over an existing LaunchAgent");
+  if ((await status()).running && (!present || !loaded)) {
+    throw new Error("stop or migrate the existing unsupervised daemon first");
+  }
+  if (!present) {
+    const contents = renderDaemonPlist(realpathSync(process.execPath), realpathSync(process.argv[1]), RUNTIME_ROOT);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, contents, { flag: "wx", mode: 0o600 });
+  }
+  try {
+    launchctl("enable", macService());
+    if (!(await status()).running) macStart();
+    await waitUntilReady();
+    if ((await status()).mode !== "private-socket") throw new Error("cannot verify private daemon readiness");
+    emit({ enabled: true, running: true, note: "Starts when this macOS user logs in." });
+  } catch (e) {
+    if (!loaded) {
+      try { if (macLoaded()) launchctl("bootout", macService()); } catch {}
+    }
+    if (!enabled) { try { launchctl("disable", macService()); } catch {} }
+    if (!present) unlinkSync(file);
+    throw e;
+  }
+}
+
 async function awaitDown(pid) {
   for (let i = 0; i < 70; i++) {
     let running;
@@ -105,6 +218,7 @@ async function start() {
   const before = await status();
   if (before.running) return before;
   if (managedUnit()) systemctl("start", UNIT);
+  else if (managedMac() && macEnabled()) macStart();
   else spawnDaemon({ privateSocket: true });
   await waitUntilReady();
   const after = await status();
@@ -120,6 +234,7 @@ async function stop() {
     throw new Error("legacy daemon is not managed by this command; use its existing supervisor");
   }
   if (managedUnit()) systemctl("stop", UNIT);
+  else if (managedMac() && macLoaded()) launchctl("bootout", macService());
   else {
     const info = lstatSync(RUNTIME_PID);
     const pid = Number(readFileSync(RUNTIME_PID, "utf8").trim());
@@ -135,10 +250,11 @@ async function stop() {
 
 async function autostart(action) {
   requireLocalDaemon();
-  if (process.platform !== "linux") throw new Error("daemon autostart is supported on Linux systemd only");
   if (process.env.CLI2MCP_RUNTIME_HOME || process.env.CLI2MCP_RUNTIME_PORT) {
     throw new Error("autostart requires the default runtime profile");
   }
+  if (process.platform === "darwin") return autostartMac(action);
+  if (process.platform !== "linux") throw new Error("daemon autostart requires Linux or macOS");
   const unit = unitTarget();
   const present = unitOwned(unit);
   if (action === "status") {

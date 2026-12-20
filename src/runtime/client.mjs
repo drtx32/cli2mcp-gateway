@@ -55,7 +55,7 @@ export function request(method, params = {}, timeoutMs = 30_000) {
     });
     socket.on("error", error => finish(error));
     socket.on("close", () => {
-      if (!settled) finish(new Error("runtime daemon closed the connection"));
+      if (!settled) finish(Object.assign(new Error("runtime daemon closed the connection"), { code: "ECONNRESET" }));
     });
   });
 }
