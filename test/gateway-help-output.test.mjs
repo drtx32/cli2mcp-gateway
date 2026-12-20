@@ -6,12 +6,10 @@ import { resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 const node = process.execPath;
 
-test("Gateway server help explains responseMode belongs to the MCP Gateway", () => {
+test("Gateway server command help leaves responseMode to the MCP tools", () => {
   const output = execFileSync(node, [resolve(root, "bin/cli2mcp-gateway.cjs"), "server", "--help"], { encoding: "utf8" });
-  assert.match(output, /Gateway-only responseMode/);
-  assert.match(output, /not a CLI flag/);
-  assert.match(output, /_run tool description and input schema/);
-  assert.match(output, /wrapped CLI's own --help/);
+  assert.match(output, /Commands:/);
+  assert.doesNotMatch(output, /responseMode|_run|commandPath/);
 });
 
 test("foreground server help documents modes, legacy defaults, limits, typed content and safe retries", () => {
