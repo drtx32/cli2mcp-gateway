@@ -47,6 +47,8 @@ import {
   workspaceHelpText,
 } from "./workspace.mjs";
 
+import { configureWorkspaceTransfer, TRANSFER_PATH } from "./workspace-transfer.mjs";
+
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // ===== 1. 环境变量解析(单一来源) =====
@@ -1273,6 +1275,16 @@ async function runHttp() {
     });
   }
 
+  const workspaceNames = process.env.CLI2MCP_TRANSFER_WORKSPACES;
+  if (workspaceNames?.trim() && [env.MCP_PATH, healthPath].some(
+    path => path === TRANSFER_PATH || path.startsWith(TRANSFER_PATH + "/")
+  )) throw new Error("transfer route conflicts with an existing HTTP route");
+  const closeTransfer = await configureWorkspaceTransfer(app, perServiceWorkspace, {
+    workspaceNames,
+    socketPath: process.env.CLI2MCP_TRANSFER_SOCKET,
+    mediaFormats: process.env.CLI2MCP_TRANSFER_MEDIA,
+  });
+
   // ----- 5.3 Routes -----
   // /health: minimal info for LB probes. toolNames are *internal* structure
   // (subcommand lists, namespaced tool ids) — exposing them unauthenticated is
@@ -1455,7 +1467,7 @@ async function runHttp() {
     }, 10_000);
     forceExit.unref();
 
-    await Promise.allSettled(transportClosePromises);
+    await Promise.allSettled([...transportClosePromises, closeTransfer?.()]);
     clearTimeout(forceExit);
     console.log("[shutdown] clean exit");
     process.exit(0);
