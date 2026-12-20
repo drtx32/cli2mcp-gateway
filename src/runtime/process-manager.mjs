@@ -228,7 +228,7 @@ export async function startInstance(id) {
 export async function stopInstance(id) {
   const instance = getInstance(id);
   if (!instance) throw new Error("instance not found: " + id);
-  if (instance.pid && process.env.CLI2MCP_RUNTIME_UNIX === "1" &&
+  if (instance.pid && (process.env.CLI2MCP_RUNTIME_UNIX === "1" || process.env.CLI2MCP_RUNTIME_WIN === "1") &&
       isAlive(instance.pid) && children.get(id)?.pid !== instance.pid) {
     throw new Error("refusing to stop a live process not started by this daemon");
   }

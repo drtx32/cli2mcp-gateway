@@ -3,7 +3,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSyn
 import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { request, spawnDaemon, waitUntilReady } from "./client.mjs";
+import { windowsTask } from "./windows-autostart.mjs";
+import { requestWin } from "./windows-control.mjs";
+import { request, requestLegacy, spawnDaemon, waitUntilReady } from "./client.mjs";
 import { RUNTIME_ROOT, RUNTIME_PID, DAEMON_SOCKET } from "./paths.mjs";
 
 const HELP = `Usage:
@@ -12,7 +14,8 @@ const HELP = `Usage:
 
 These commands manage the Box runtime, not standalone Gateway services.
 Stopping it also stops its Boxes. Starting it does not resume stopped Boxes.
-Autostart uses Linux systemd (never changes user linger) or macOS launchd (at user login).`;
+Autostart uses Linux systemd (no linger changes), macOS launchd, or Windows Task Scheduler.
+macOS and Windows autostart runs after the user logs in.`;
 const UNIT = "cli2mcp-runtime.service";
 const SIGNATURE = "# Managed by cli2mcp-gateway server daemon\n";
 const emit = data => console.log(JSON.stringify(data, null, 2));
@@ -204,7 +207,12 @@ async function awaitDown(pid) {
   for (let i = 0; i < 70; i++) {
     let running;
     try { running = (await status()).running; }
-    catch (e) { if (e.code !== "ECONNRESET") throw e; await sleep(150); continue; }
+    catch (e) {
+      // The listener can close after connect but before the shutdown probe writes.
+      if (e.code !== "ECONNRESET" && e.code !== "EPIPE") throw e;
+      await sleep(150);
+      continue;
+    }
     if (!running && !existsSync(DAEMON_SOCKET)) {
       try { process.kill(pid, 0); } catch (e) { if (e.code === "ESRCH") return; throw e; }
     }
@@ -297,14 +305,104 @@ export async function runDaemonCli(args) {
     console.log(HELP); return;
   }
   if (args[0] === "autostart" && args.length === 2) {
-    await autostart(args[1]); return;
+    if (process.platform === "win32") await windowsAutostart(args[1]);
+    else await autostart(args[1]);
+    return;
   }
   if (args.length !== 1) throw new Error(HELP);
+  if (process.platform === "win32") { await runWindowsLifecycle(args[0]); return; }
   switch (args[0]) {
     case "status": emit(await status()); break;
     case "start": emit(await start()); break;
     case "stop": emit(await stop()); break;
     case "restart": await stop(); emit(await start()); break;
     default: throw new Error(HELP);
+  }
+}
+
+function isOfflineWindows(e) {
+  return e.code === "ENOENT" || e.code === "ECONNREFUSED";
+}
+async function windowsStatus() {
+  try {
+    const current = await requestWin("runtime_status", {}, 4000);
+    if (current?.mode !== "windows-private") throw new Error("unrecognized Windows daemon");
+    return { running: true, ...current };
+  } catch (e) {
+    if (!isOfflineWindows(e)) throw e;
+    return { running: false };
+  }
+}
+async function windowsStart() {
+  const current = await windowsStatus();
+  if (current.running) return current;
+  try {
+    await requestLegacy("runtime_status", {}, 1000);
+    throw new Error("legacy daemon is running; use its existing supervisor first");
+  } catch (e) { if (!isOfflineWindows(e)) throw e; }
+  if (windowsTask("status").enabled) windowsTask("start");
+  else spawnDaemon({windowsManaged:true});
+  return waitWindowsReady();
+}
+async function waitWindowsReady() {
+  const deadline = Date.now()+30000;
+  while(Date.now()<deadline) {
+    try { const r=await windowsStatus(); if(r.running)return r; }
+    catch(e) { if(e.code!=="ECONNRESET")throw e; }
+    await sleep(350);
+  }
+  throw new Error("could not verify a private Windows daemon");
+}
+async function windowsStop() {
+  const before=await windowsStatus();
+  if(!before.running)return before;
+  if (!(await requestWin("runtime_stop",{},4000)).stopping) throw new Error("Windows daemon did not confirm shutdown");
+  const deadline=Date.now()+30000;
+  while(Date.now()<deadline) {
+    try {
+      if(!(await windowsStatus()).running) {
+        try { process.kill(before.pid,0); }
+        catch(e) { if (e.code==="ESRCH") return {running:false}; throw e; }
+      }
+    } catch(e) { if(e.code!=="ECONNRESET" && e.code!=="EPIPE")throw e; }
+    await sleep(350);
+  }
+  throw new Error("Windows daemon did not confirm shutdown");
+}
+async function runWindowsLifecycle(action) {
+  if(action==="status") emit(await windowsStatus());
+  else if(action==="start") emit(await windowsStart());
+  else if(action==="stop") emit(await windowsStop());
+  else if(action==="restart") {await windowsStop();emit(await windowsStart());}
+  else throw new Error(HELP);
+}
+
+async function windowsAutostart(action) {
+  const previous = windowsTask("status");
+  if (action === "status") { emit(previous); return; }
+  if (action === "disable") {
+    if (previous.installed) {
+      windowsTask("disable");
+      if (previous.state === "Running") await windowsStop();
+    }
+    emit({enabled:false});
+    return;
+  }
+  if(action!=="enable")throw new Error(HELP);
+  if ((await windowsStatus()).running && previous.state!=="Running") {
+    throw new Error("stop the existing unsupervised Windows daemon first");
+  }
+  try {
+    windowsTask("enable");
+    if (!(await windowsStatus()).running) await windowsStart();
+    emit({enabled:true,running:true,note:"Starts when this Windows user logs in."});
+  } catch(e) {
+    try {
+      if(!previous.installed||!previous.enabled) {
+        if(windowsTask("status").state==="Running")await windowsStop().catch(()=>{});
+        windowsTask(previous.installed?"disable":"remove");
+      }
+    } catch {}
+    throw e;
   }
 }

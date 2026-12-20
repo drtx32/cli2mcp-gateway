@@ -512,7 +512,9 @@ to inspect or turn off the registration. Boot without user login requires
 linger configured by the administrator; the CLI does not change it. The
 managed daemon uses a private user Unix socket. On macOS, the same commands
 register a user LaunchAgent in the active GUI session. It starts at that user's
-login, not before login. Windows does not yet implement `server daemon`.
+login, not before login. Windows supports the four manual lifecycle commands on a private authenticated
+pipe. Windows autostart registers a limited-privilege task for the current user
+and runs after that user logs in.
 The legacy runtime commands remain compatible for existing installations.
 
 `serve` remains the foreground entrypoint. For Windows-friendly background
