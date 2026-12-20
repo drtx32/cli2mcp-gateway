@@ -155,9 +155,8 @@ const legacy = {
   get: { description: "Show a Box's metadata as JSON.", usage: "<id>", example: "box-id" },
   rename: {
     description: "Rename a registered Box.",
-    usage: "<id> --name NAME",
-    options: [["--name NAME", "Set the new Box name."]],
-    example: "box-id --name renamed",
+    usage: "<id> <name>",
+    example: "box-id renamed",
   },
   update: {
     description: "Change the configuration of a registered Box.",

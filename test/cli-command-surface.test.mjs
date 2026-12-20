@@ -36,6 +36,13 @@ test("server and client group help explain one command per row; invoked legacy a
   assert.equal(await cli("server", "serve", "--help"), await cli("serve", "--help"));
 });
 
+test("legacy rename help documents its positional name", async () => {
+  const help = await cli("rename", "--help");
+  assert.match(help, /^Usage: cli2mcp-gateway rename <id> <name>$/m);
+  assert.match(help, /^  cli2mcp-gateway rename box-id renamed$/m);
+  assert.doesNotMatch(help, /--name/);
+});
+
 test("nested and explicit legacy help are side-effect free, even with real-looking arguments", async t => {
   const home = await mkdtemp(join(tmpdir(), "gw-cli-help-"));
   const stateRoot = join(home, "runtime");
@@ -68,6 +75,7 @@ test("nested and explicit legacy help are side-effect free, even with real-looki
     ["client", "workspace", "ls"],
     ["client", "workspace", "push"],
     ["box", "logs"],
+    ["rename"],
     ["start"],
   ];
   const env = {
