@@ -18,6 +18,7 @@ const SERVER_HELP = `Usage:
   cli2mcp-gateway server revoke <client-id>
   cli2mcp-gateway server box up|list|logs|start|stop|restart
   cli2mcp-gateway server config check|list
+  cli2mcp-gateway server daemon start|stop|restart|status|autostart
 
 For CLI services in dual or triple tool mode, the MCP _run tool accepts a
 Gateway-only responseMode argument; use structured for JSON, text for plain

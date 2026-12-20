@@ -1,9 +1,9 @@
-import { appendFileSync, existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { resolve } from "node:path";
 
 import { loadBoxConfig, configSummary } from "../box-config.mjs";
-import { RUNTIME_LOG, RUNTIME_PID, ensureRuntimeDirs } from "./paths.mjs";
+import { RUNTIME_LOG, RUNTIME_PID, DAEMON_SOCKET, assertPrivateControlDir, ensureRuntimeDirs } from "./paths.mjs";
 import {
   createInstance,
   deleteInstance,
@@ -20,6 +20,7 @@ import {
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.CLI2MCP_RUNTIME_PORT || 31990);
+const useUnix = process.env.CLI2MCP_RUNTIME_UNIX === "1";
 let shuttingDown = false;
 let operationTail = Promise.resolve();
 
@@ -63,7 +64,8 @@ async function invoke(method, params = {}) {
       return {
         ok: true,
         pid: process.pid,
-        port: PORT,
+        port: useUnix ? null : PORT,
+        mode: useUnix ? "private-socket" : "legacy",
         registry: listInstances().length,
       };
     case "list":
@@ -169,13 +171,66 @@ async function handleConnection(socket) {
   });
 }
 
+
+async function clearStalePrivateSocket() {
+  let before;
+  try {
+    before = lstatSync(DAEMON_SOCKET, { bigint: true });
+  } catch (e) {
+    if (e.code === "ENOENT") return;
+    throw e;
+  }
+  if (!before.isSocket() || before.uid !== BigInt(process.getuid())) {
+    throw new Error("refusing to remove an unowned or invalid daemon socket");
+  }
+  const stale = await new Promise((resolve, reject) => {
+    const socket = createConnection(DAEMON_SOCKET);
+    socket.setTimeout(1000);
+    socket.once("timeout", () => {
+      socket.destroy();
+      reject(new Error("could not verify whether the daemon socket is stale"));
+    });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(false);
+    });
+    socket.once("error", e => {
+      socket.destroy();
+      if (e.code === "ECONNREFUSED" || e.code === "ENOENT") resolve(true);
+      else reject(e);
+    });
+  });
+  if (!stale) throw new Error("private runtime daemon is already listening");
+  assertPrivateControlDir();
+  let current;
+  try {
+    current = lstatSync(DAEMON_SOCKET, { bigint: true });
+  } catch (e) {
+    if (e.code === "ENOENT") return;
+    throw e;
+  }
+  if (!current.isSocket() || current.uid !== before.uid || current.dev !== before.dev ||
+      current.ino !== before.ino || current.ctimeNs !== before.ctimeNs) {
+    throw new Error("daemon socket changed during restart; retry");
+  }
+  unlinkSync(DAEMON_SOCKET);
+}
+
 export async function runRuntimeDaemon() {
   ensureRuntimeDirs();
-  writeFileSync(RUNTIME_PID, String(process.pid) + "\n", "utf8");
-  log("runtime daemon starting on " + HOST + ":" + PORT);
+  if (useUnix) {
+    assertPrivateControlDir(true);
+    await clearStalePrivateSocket();
+  }
+  log("runtime daemon starting on " + (useUnix ? "a private user socket" : HOST + ":" + PORT));
   const server = createServer(handleConnection);
 
-  const shutdown = async signal => {
+  let stopping;
+  const shutdown = signal => {
+    stopping ??= drain(signal);
+    return stopping;
+  };
+  const drain = async signal => {
     if (shuttingDown) return;
     shuttingDown = true;
     log("runtime daemon received " + signal);
@@ -192,16 +247,18 @@ export async function runRuntimeDaemon() {
 
   await new Promise((resolvePromise, reject) => {
     server.once("error", reject);
-    server.listen(PORT, HOST, resolvePromise);
+    if (useUnix) server.listen(DAEMON_SOCKET, resolvePromise);
+    else server.listen(PORT, HOST, resolvePromise);
   });
+  writeFileSync(RUNTIME_PID, String(process.pid) + "\n", { encoding: "utf8", mode: 0o600 });
   log("runtime daemon ready");
   await new Promise(resolvePromise => server.once("close", resolvePromise));
+  await stopping;
 }
 
 if (process.argv.includes("--foreground")) {
   runRuntimeDaemon().catch(error => {
     log("runtime daemon failed: " + error.stack);
-    try { unlinkSync(RUNTIME_PID); } catch {}
     process.exitCode = 1;
   });
 }

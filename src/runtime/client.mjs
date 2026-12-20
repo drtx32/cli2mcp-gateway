@@ -1,17 +1,32 @@
+import { lstatSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
-import { RUNTIME_PID } from "./paths.mjs";
+import { RUNTIME_PID, DAEMON_SOCKET, assertPrivateControlDir } from "./paths.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.CLI2MCP_RUNTIME_PORT || 31990);
 const daemonEntry = resolve(dirname(fileURLToPath(import.meta.url)), "daemon.mjs");
 
-function request(method, params = {}, timeoutMs = 30_000) {
+function endpoint() {
+  if (process.platform !== "win32") {
+    try {
+      const stat = lstatSync(DAEMON_SOCKET);
+      assertPrivateControlDir();
+      if (!stat.isSocket() || stat.uid !== process.getuid?.()) throw new Error("invalid daemon control socket");
+      return { path: DAEMON_SOCKET };
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  return { host: HOST, port: PORT };
+}
+
+export function request(method, params = {}, timeoutMs = 30_000) {
   return new Promise((resolvePromise, reject) => {
-    const socket = createConnection({ host: HOST, port: PORT });
+    const socket = createConnection(endpoint());
     let buffer = "";
     let settled = false;
     const timer = setTimeout(() => finish(new Error("runtime daemon request timed out")), timeoutMs);
@@ -40,12 +55,12 @@ function request(method, params = {}, timeoutMs = 30_000) {
     });
     socket.on("error", error => finish(error));
     socket.on("close", () => {
-      if (!settled) finish(new Error("runtime daemon closed the connection"));
+      if (!settled) finish(Object.assign(new Error("runtime daemon closed the connection"), { code: "ECONNRESET" }));
     });
   });
 }
 
-async function waitUntilReady(timeoutMs = 10_000) {
+export async function waitUntilReady(timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
@@ -60,12 +75,12 @@ async function waitUntilReady(timeoutMs = 10_000) {
   throw new Error("timed out waiting for runtime daemon: " + (lastError?.message || "unknown error"));
 }
 
-function spawnDaemon() {
+export function spawnDaemon({ privateSocket = false } = {}) {
   const child = spawn(process.execPath, [daemonEntry, "--foreground"], {
     detached: true,
     windowsHide: true,
     stdio: "ignore",
-    env: { ...process.env },
+    env: { ...process.env, ...(privateSocket ? { CLI2MCP_RUNTIME_UNIX: "1" } : {}) },
   });
   child.unref();
 }
@@ -75,6 +90,14 @@ export async function ensureDaemon() {
     await request("runtime_status");
     return;
   } catch {}
+  if (process.platform !== "win32") {
+    try {
+      assertPrivateControlDir();
+      throw new Error("managed runtime is stopped; run cli2mcp-gateway server daemon start");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
   spawnDaemon();
   await waitUntilReady();
 }

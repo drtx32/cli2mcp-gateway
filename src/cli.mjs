@@ -82,6 +82,12 @@ async function run() {
     return;
   }
 
+  if (command === "server" && args[1] === "daemon") {
+    const { runDaemonCli } = await import("./runtime/daemon-control.mjs");
+    await runDaemonCli(args.slice(2));
+    return;
+  }
+
   if (command === "server" || command === "client") {
     const { runTransferCli } = await import("./workspace-transfer-cli.mjs");
     await runTransferCli(command, args.slice(1));
