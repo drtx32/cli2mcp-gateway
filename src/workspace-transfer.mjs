@@ -1,7 +1,7 @@
 // Separate control and data planes. No workspace credential is accepted by MCP.
 import express from "express";
 import { createServer, request } from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, lstat, readdir, unlink, open, link, realpath, readFile } from "node:fs/promises";
 import { isAbsolute, dirname, join, relative, sep } from "node:path";
 import { MEDIA_LIMITS, normalizeMedia } from "./workspace-media.mjs";
@@ -12,6 +12,8 @@ export const TRANSFER_PATH = "/_cli2mcp/transfer/v1";
 const INBOX = "gateway-uploads";
 const MAX_FILE = Math.max(...Object.values(MEDIA_LIMITS));
 const sha256 = data => createHash("sha256").update(data).digest("hex");
+const TICKET_TTL = 5 * 60 * 1000;
+const TICKET_LIMIT = 256;
 const TTL = 24 * 60 * 60 * 1000;
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 const UPLOAD = new RegExp("^" + UUID + "--(" + UUID + ")\\.(png|wav|mp4)$");
@@ -88,6 +90,20 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
   }
   if (!selected.size) throw new Error("no transfer workspace selected");
   const pairing = createWorkspacePairing();
+  const tickets = new Map();
+
+  function findTicket(req) {
+    const secret = token(req);
+    if (!/^upload_[A-Za-z0-9_-]{43}$/.test(secret ?? "")) return;
+    const key = sha256(secret);
+    const record = tickets.get(key);
+    if (!record) return;
+    if (record.expiresAt <= Date.now()) {
+      tickets.delete(key);
+      return;
+    }
+    return { key, record };
+  }
 
   const admin = express.Router();
   admin.use(express.json({ limit: "1kb" }));
@@ -95,6 +111,23 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     if (!selected.has(req.body?.workspace)) return error(res, 404, "workspace_not_enabled");
     try { res.json(pairing.issue(req.body.workspace)); }
     catch { error(res, 429, "pairing_limit"); }
+  });
+  admin.post("/upload-ticket", (req, res) => {
+    const { workspace, type } = req.body ?? {};
+    const inbox = selected.get(workspace);
+    if (!inbox) return error(res, 404, "workspace_not_enabled");
+    if (!inbox.accepted.has(type)) return error(res, 415, "media_not_allowed");
+    const now = Date.now();
+    for (const [key, record] of tickets) if (record.expiresAt <= now) tickets.delete(key);
+    if (tickets.size >= TICKET_LIMIT) return error(res, 429, "ticket_limit");
+    const secret = "upload_" + randomBytes(32).toString("base64url");
+    const expiresAt = now + TICKET_TTL;
+    const maxBytes = Math.min(MEDIA_LIMITS[type], inbox.maxFileBytes);
+    tickets.set(sha256(secret), { workspace, kind: type, expiresAt, maxBytes });
+    res.set("Cache-Control", "no-store").json({
+      method: "POST", path: TRANSFER_PATH + "/upload", token: secret,
+      workspace, mediaType: type, maxBytes, expiresAt,
+    });
   });
   admin.post("/revoke", (req, res) => {
     if (typeof req.body?.clientId !== "string" || !pairing.revoke(req.body.clientId)) return error(res, 404, "client_not_found");
@@ -115,6 +148,38 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     if (result.error) return error(res, result.error === "invalid_code" ? 401 : 429, result.error);
     res.json(result);
   });
+  let buffering = 0;
+  const reserveBuffer = (req, res, next) => {
+    if (!req.is("application/octet-stream") || req.headers["content-encoding"]) return error(res, 415, "expected_octet_stream");
+    if (buffering >= 4) return error(res, 429, "upload_busy");
+    if (req.transferTicket) tickets.delete(req.transferTicket.key); // consume synchronously before reading bytes
+    buffering++;
+    let counted = true;
+    const release = () => { if (counted) { counted = false; buffering--; } };
+    res.once("close", release);
+    res.once("finish", release);
+    next();
+  };
+  router.post("/upload", (req, res, next) => {
+    const ticket = findTicket(req);
+    if (!ticket) return error(res, 401, "upload_ticket_required");
+    const { workspace, kind, maxBytes: limit } = ticket.record;
+    const length = req.get("Content-Length");
+    const bytes = length == null ? null : Number(length);
+    const hash = req.get("X-Upload-Sha256") ?? null;
+    if ((bytes != null && (!Number.isSafeInteger(bytes) || bytes < 1)) ||
+        (hash != null && !/^[0-9a-f]{64}$/.test(hash))) return error(res, 400, "invalid_upload_metadata");
+    if (bytes != null && bytes > limit) return error(res, 413, "file_too_large");
+    req.transferTicket = ticket;
+    req.transferWorkspace = workspace;
+    req.inbox = selected.get(workspace);
+    req.uploadOwner = randomUUID();
+    req.upload = { kind, bytes, hash, id: randomUUID(), limit };
+    next();
+  }, reserveBuffer, (req, res, next) =>
+    express.raw({ limit: req.upload.limit, inflate: false, type: "application/octet-stream" })(req, res, next),
+  storeUpload);
+
   router.use((req, res, next) => {
     req.transferClient = pairing.authorize(token(req));
     if (!req.transferClient) return error(res, 401, "pairing_required");
@@ -143,7 +208,6 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     }
     res.json({ files: own.slice(0, req.inbox.maxListEntries).map(present) });
   });
-  let buffering = 0;
   router.post("/workspaces/:workspace/files", scoped, (req, res, next) => {
     const ext = typeof req.query.ext === "string" ? req.query.ext.slice(1) : "";
     if (req.query.ext !== "." + ext || !req.inbox.accepted.has(ext)) return error(res, 415, "media_not_allowed");
@@ -158,29 +222,33 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     const length = req.get("Content-Length");
     if (length != null && (Number(length) !== bytes)) return error(res, 400, "upload_integrity");
     req.upload = { kind: ext, bytes, hash, id, limit };
-    if (!req.is("application/octet-stream") || req.headers["content-encoding"]) return error(res, 415, "expected_octet_stream");
-    if (buffering >= 4) return error(res, 429, "upload_busy");
-    buffering++;
-    let counted = true;
-    const release = () => { if (counted) { counted = false; buffering--; } };
-    res.once("close", release);
-    res.once("finish", release);
+    req.transferWorkspace = req.params.workspace;
+    req.uploadOwner = req.transferClient.clientId;
     next();
-  }, express.raw({ limit: MAX_FILE, inflate: false, type: "application/octet-stream" }), async (req, res) => {
+  }, reserveBuffer, express.raw({ limit: MAX_FILE, inflate: false, type: "application/octet-stream" }), storeUpload);
+
+  function stillAuthorized(req) {
+    return req.transferTicket ? req.transferTicket.record.expiresAt > Date.now() :
+      pairing.authorize(token(req), req.transferWorkspace);
+  }
+
+  async function storeUpload(req, res) {
     const inbox = req.inbox;
     if (!Buffer.isBuffer(req.body) || !req.body.length) return error(res, 400, "empty_upload");
     const manifest = req.upload;
-    if (req.body.length !== manifest.bytes || sha256(req.body) !== manifest.hash) return error(res, 400, "upload_integrity");
+    const sourceHash = sha256(req.body);
+    if ((manifest.bytes != null && req.body.length !== manifest.bytes) ||
+        (manifest.hash != null && sourceHash !== manifest.hash)) return error(res, 400, "upload_integrity");
     if (res.destroyed) return;
     if (inbox.busy) return error(res, 429, "upload_busy");
     inbox.busy = true;
     const { id, kind, limit } = manifest;
-    const name = req.transferClient.clientId + "--" + id + "." + kind;
+    const name = req.uploadOwner + "--" + id + "." + kind;
     const tmp = join(inbox.directory, "." + id + ".tmp");
     let staged = false;
     try {
       const files = await inventory(inbox);
-      if (files.some(file => file.fileId === id && file.name.startsWith(req.transferClient.clientId + "--"))) {
+      if (files.some(file => file.fileId === id && file.name.startsWith(req.uploadOwner + "--"))) {
         return error(res, 409, "upload_already_exists");
       }
       let media;
@@ -201,7 +269,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
       if (usage.files >= inbox.maxFiles || usage.totalBytes + media.length > inbox.maxTotalBytes) {
         return error(res, 413, "workspace_quota");
       }
-      if (!pairing.authorize(token(req), req.params.workspace)) return error(res, 401, "pairing_required");
+      if (!stillAuthorized(req)) return error(res, 401, req.transferTicket ? "upload_ticket_expired" : "pairing_required");
       if (res.destroyed) return;
       const fd = await open(tmp, "wx", 0o600);
       staged = true;
@@ -211,19 +279,19 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
       const stagedBytes = await readFile(tmp);
       if (stagedBytes.length !== media.length || sha256(stagedBytes) !== outputHash) return error(res, 500, "storage_integrity");
       if (res.destroyed) return;
-      if (!pairing.authorize(token(req), req.params.workspace)) return error(res, 401, "pairing_required");
+      if (!stillAuthorized(req)) return error(res, 401, req.transferTicket ? "upload_ticket_expired" : "pairing_required");
       await link(tmp, join(inbox.directory, name)); // atomic publication; never overwrite
       res.status(201).json({
-        workspace: req.params.workspace, fileId: id, path: INBOX + "/" + name,
+        workspace: req.transferWorkspace, fileId: id, path: INBOX + "/" + name,
         mediaType: kind, bytes: media.length, sha256: outputHash,
-        sourceBytes: manifest.bytes, sourceSha256: manifest.hash,
+        sourceBytes: req.body.length, sourceSha256: sourceHash,
         expiresAt: (await lstat(join(inbox.directory, name))).mtimeMs + inbox.uploadTTL,
       });
     } finally {
       if (staged) await unlink(tmp).catch(() => {});
       inbox.busy = false;
     }
-  });
+  }
   router.use((err, _req, res, _next) => {
     if (err.type === "entity.too.large") return error(res, 413, "file_too_large");
     if (err.status >= 400 && err.status < 500) return error(res, err.status, "invalid_request");

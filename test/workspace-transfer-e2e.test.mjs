@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { request } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
-import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
@@ -181,4 +181,65 @@ test("upload-ID lookup reconciles uploads beyond max_list_entries", { skip: proc
   assert.deepEqual(await invalid.json(), { error: "invalid_upload_id" });
   const unauthenticated = await fetch(filesUrl + first.fileId);
   assert.equal(unauthenticated.status, 401);
+});
+
+test("one-use workspace tickets accept raw uploads without a paired client", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t, true);
+  const issue = async () => JSON.parse((await f.cli("server", "upload-ticket", "--workspace", "first", "--type", "png")).stdout);
+  const send = (ticket, body, extra = {}) => fetch(f.origin + TRANSFER_PATH + "/upload", {
+    method: "POST", headers: { Authorization: "Bearer " + ticket, "Content-Type": "application/octet-stream", ...extra }, body,
+  });
+  const ticket = await issue();
+  assert.equal(ticket.path, TRANSFER_PATH + "/upload");
+  assert.equal(ticket.maxBytes, 128);
+  assert.ok(ticket.expiresAt > Date.now() && ticket.expiresAt <= Date.now() + 300_000);
+  assert.equal((await send(token, png)).status, 401);
+  assert.equal((await postJson(f.port, "/mcp", {}, { token: ticket.token })).status, 401);
+  assert.equal((await fetch(f.origin + TRANSFER_PATH + "/workspaces", {
+    headers: { Authorization: "Bearer " + ticket.token },
+  })).status, 401);
+  assert.equal((await fetch(f.origin + TRANSFER_PATH + "/workspaces/second/files?ext=.png", {
+    method: "POST", headers: { Authorization: "Bearer " + ticket.token, "Content-Type": "application/octet-stream" }, body: png,
+  })).status, 401);
+  await assert.rejects(f.cli("server", "upload-ticket", "--workspace", "missing", "--type", "png"), /workspace_not_enabled/);
+  await assert.rejects(f.cli("server", "upload-ticket", "--workspace", "first", "--type", "wav"), /media_not_allowed/);
+
+  const wrongHash = await issue();
+  assert.equal((await send(wrongHash.token, png, { "X-Upload-Sha256": "0".repeat(64) })).status, 400);
+  assert.equal((await send(wrongHash.token, png)).status, 401);
+
+  const badImage = await issue();
+  assert.equal((await send(badImage.token, Buffer.from("invalid image"))).status, 415);
+  assert.equal((await send(badImage.token, png)).status, 401);
+
+  const tooBig = await issue();
+  assert.equal((await send(tooBig.token, Buffer.alloc(129))).status, 413);
+  assert.deepEqual(await readdir(join(f.dir, "first", "gateway-uploads")), []);
+
+  const outcomes = await Promise.all([send(ticket.token, png), send(ticket.token, png)]);
+  assert.deepEqual(outcomes.map(res => res.status).sort(), [201, 401]);
+  const saved = await outcomes.find(res => res.status === 201).json();
+  assert.equal(saved.workspace, "first");
+  assert.equal(saved.sourceSha256, createHash("sha256").update(png).digest("hex"));
+  assert.deepEqual(await readFile(join(f.dir, "first", saved.path)), storedPng);
+  assert.equal((await lstat(join(f.dir, "first", saved.path))).mode & 0o777, 0o600);
+  assert.deepEqual(await readdir(join(f.dir, "second", "gateway-uploads")), []);
+
+  const chunked = await issue();
+  const response = await new Promise((resolve, reject) => {
+    const wire = request(f.origin + chunked.path, { method: "POST", headers: {
+      Authorization: "Bearer " + chunked.token, "Content-Type": "application/octet-stream",
+    } }, res => { res.resume(); res.once("end", () => resolve(res.statusCode)); });
+    wire.once("error", reject);
+    wire.write(png.subarray(0, 10));
+    wire.end(png.subarray(10));
+  });
+  assert.equal(response, 201);
+
+  await withSession(f.port, { token }, async ({ listTools, callTool }) => {
+    const tool = (await listTools()).tools.find(tool => tool.name.includes("first") && tool.name.endsWith("_workspace"));
+    const got = await callTool(tool.name, { subcommand: "read", path: saved.path });
+    const image = got.result.content.find(part => part.type === "image");
+    assert.equal(image.data, storedPng.toString("base64"));
+  });
 });

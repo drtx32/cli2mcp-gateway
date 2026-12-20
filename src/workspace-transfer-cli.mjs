@@ -16,6 +16,7 @@ const HELP = `Usage:
 const SERVER_HELP = `Usage:
   cli2mcp-gateway server serve [--config-file FILE] [--http|--stdio]
   cli2mcp-gateway server pair --workspace <workspace>
+  cli2mcp-gateway server upload-ticket --workspace <workspace> --type <png|wav|mp4>
   cli2mcp-gateway server revoke <client-id>
   cli2mcp-gateway server box up|list|logs|start|stop|restart
   cli2mcp-gateway server config check|list
@@ -152,6 +153,16 @@ export async function runTransferCli(command, args) {
     if (action === "pair" && a === "--workspace" && b && args.length === 3) {
       json(await callTransferAdmin(socket, "/pair", { workspace: b }));
       return;
+    }
+    if (action === "upload-ticket" && args.length === 5) {
+      const pairs = [[a, b], [c, args[4]]];
+      const opts = new Map(pairs);
+      if (opts.size === 2 && opts.get("--workspace") && opts.get("--type")) {
+        json(await callTransferAdmin(socket, "/upload-ticket", {
+          workspace: opts.get("--workspace"), type: opts.get("--type"),
+        }));
+        return;
+      }
     }
     if (action === "revoke" && a && args.length === 2) {
       json(await callTransferAdmin(socket, "/revoke", { clientId: a }));
