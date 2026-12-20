@@ -282,6 +282,8 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
       if (res.destroyed) return;
       if (!stillAuthorized(req)) return error(res, 401, req.transferTicket ? "upload_ticket_expired" : "pairing_required");
       await link(tmp, join(inbox.directory, name)); // atomic publication; never overwrite
+      // Finish normal staging cleanup before telling MCP callers the file is ready.
+      try { await unlink(tmp); staged = false; } catch { /* finally retries cleanup */ }
       res.status(201).json({
         workspace: req.transferWorkspace, fileId: id, path: INBOX + "/" + name,
         mediaType: kind, bytes: media.length, sha256: outputHash,
