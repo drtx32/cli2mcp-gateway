@@ -11,6 +11,7 @@ const HELP = `Usage:
   cli2mcp-gateway client pair <gateway-url>
   cli2mcp-gateway client list
   cli2mcp-gateway client workspace ls <workspace> [gateway-uploads]
+  cli2mcp-gateway client workspace ls <workspace> --upload-id <upload-id>
   cli2mcp-gateway client workspace push <workspace> <local-file>`;
 const SERVER_HELP = `Usage:
   cli2mcp-gateway server serve [--config-file FILE] [--http|--stdio]
@@ -30,6 +31,7 @@ const messages = {
   invalid_code: "invalid or expired pairing code; ask the gateway operator for a fresh code",
   pairing_required: "pairing expired or revoked; run client pair again",
   workspace_not_authorized: "this client is not paired to that workspace",
+  invalid_upload_id: "enter a valid upload ID",
   media_not_allowed: "file type is not allowed for this workspace",
   invalid_wav: "export as an uncompressed PCM WAV (mono/stereo, up to 120 seconds)",
   invalid_mp4: "export as a Fast Start MP4 (H.264 or HEVC, optional AAC, up to 30 seconds)",
@@ -180,15 +182,21 @@ export async function runTransferCli(command, args) {
     json(await call(url, "/workspaces", { token }));
     return;
   }
-  if (action === "workspace" && b && ["ls", "push"].includes(a) && args.length <= 4) {
+  if (action === "workspace" && b && ["ls", "push"].includes(a) && args.length <= 5) {
     const { url, token, workspace } = await readState();
     if (workspace !== b) throw new Error("this client is not paired to that workspace");
     const route = "/workspaces/" + encodeURIComponent(b) + "/files";
-    if (a === "ls" && (!c || c === "gateway-uploads")) {
+    if (a === "ls" && args.length <= 4 && (!c || c === "gateway-uploads")) {
       json(await call(url, route, { token }));
       return;
     }
-    if (a === "push" && c) {
+    if (a === "ls" && args.length === 5 && c === "--upload-id") {
+      const uploadId = args[4];
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(uploadId)) throw new Error(messages.invalid_upload_id);
+      json(await call(url, route + "?uploadId=" + encodeURIComponent(uploadId), { token }));
+      return;
+    }
+    if (a === "push" && args.length === 4 && c) {
       const kind = extname(c).toLowerCase().slice(1);
       if (!Object.hasOwn(MEDIA_LIMITS, kind)) throw new Error(messages.media_not_allowed);
       const { limits } = await call(url, "/workspaces", { token });
@@ -209,7 +217,7 @@ export async function runTransferCli(command, args) {
       }
       if (result.fileId !== id || result.mediaType !== kind || result.sourceBytes !== body.length || result.sourceSha256 !== digest ||
           !/^[0-9a-f]{64}$/.test(result.sha256 ?? "")) {
-        throw new Error("gateway did not confirm the expected upload; check workspace ls for upload ID " + id);
+        throw new Error("gateway did not confirm the expected upload; check client workspace ls " + b + " --upload-id " + id);
       }
       json(result);
       return;
