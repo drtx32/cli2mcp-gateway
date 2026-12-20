@@ -34,7 +34,7 @@ test("public config check is offline and does not print credential-bearing field
       services: { fixture: { adapter: "mcp-http", url: "http://127.0.0.1:9/mcp?secret=DO_NOT_PRINT" } },
     }));
     const run = (...args) => exec(process.execPath, [launcher, ...args], { cwd: dir, timeout: 5000 });
-    const result = await run("config", "check", "--config-file", config);
+    const result = await run("server", "config", "check", "--config-file", config);
     assert.match(result.stdout, /ok: 1 services, http transport/);
     assert.doesNotMatch(result.stdout, /DO_NOT_PRINT/);
     const legacy = await run("config", "check", "--config", config);
@@ -93,8 +93,9 @@ test("one file: legacy foreground and public box up preserve MCP and reuse an in
     assert.ok(baseline.catalog.tools.some(tool => tool.name === "fixture__echo"));
     assert.match(JSON.stringify(baseline.echoed), /synthetic verification/);
     await stop(foreground);
-    const first = await runJson("box", "up", "--config-file", "box.yaml");
+    const first = await runJson("server", "box", "up", "--config-file", "box.yaml");
     const second = await runJson("box", "up", "--config", "./box.yaml");
+    assert.deepEqual(await runJson("server", "box", "list"), await runJson("box", "list"));
     assert.equal(first.id, second.id);
     assert.equal(first.pid, second.pid);
     assert.equal(first.name, "test-box");
@@ -103,7 +104,7 @@ test("one file: legacy foreground and public box up preserve MCP and reuse an in
     assert.ok([401, 403].includes((await postJson(gatewayPort, "/mcp", { jsonrpc: "2.0", id: 1, method: "initialize" })).status));
     assert.equal((await runJson("box", "list")).length, 1);
     assert.equal((await runJson("list"))[0].id, first.id);
-    assert.ok((await run("box", "logs", "test-box")).stdout.trim());
+    assert.ok((await run("server", "box", "logs", "test-box")).stdout.trim());
     const conflict = join(dir, "other.yaml");
     await writeFile(conflict, await readFile(box));
     await assert.rejects(run("box", "up", "--config-file", conflict), /already belongs to a different configuration/);
@@ -111,7 +112,7 @@ test("one file: legacy foreground and public box up preserve MCP and reuse an in
     await writeFile(bad, "services: []\n");
     await assert.rejects(run("box", "up", "--config-file", bad), /failed validation/);
     assert.equal((await runJson("box", "list")).length, 1);
-    await run("box", "stop", "test-box");
+    await run("server", "box", "stop", "test-box");
   } finally {
     await stop(foreground);
     const daemon = Number(await readFile(join(state, "runtime.pid"), "utf8").catch(() => ""));

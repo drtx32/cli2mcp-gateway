@@ -4,43 +4,20 @@ import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { instanceStderrFile, instanceStdoutFile } from "./runtime/paths.mjs";
 import { callRuntime } from "./runtime/client.mjs";
 
-// Normalize only the new server alias so the existing parser sees identical argv.
-if (process.argv[2] === "server" && process.argv[3] === "serve") process.argv.splice(2, 1);
+// The scoped server commands share their implementations with legacy aliases.
+const serverAlias = process.argv[2] === "server" &&
+  ["serve", "box", "config"].includes(process.argv[3]);
+if (serverAlias) process.argv.splice(2, 1);
+const prefix = serverAlias ? "cli2mcp-gateway server" : "cli2mcp-gateway";
 const args = process.argv.slice(2);
 const command = args[0];
 
 function usage() {
   console.log(`Usage:
-  cli2mcp-gateway serve [--config-file FILE] [--http|--stdio]
-  cli2mcp-gateway server serve|pair|revoke
-  cli2mcp-gateway client pair|list|workspace
-  cli2mcp-gateway config check|list --config-file FILE
-  cli2mcp-gateway box up --config-file FILE
-  cli2mcp-gateway box list
-  cli2mcp-gateway box logs NAME|ID [--tail N] [--follow]
-  cli2mcp-gateway box start|stop|restart NAME|ID
+  cli2mcp-gateway server <command>
+  cli2mcp-gateway client <command>
 
-Legacy aliases:
-  cli2mcp-gateway list
-  cli2mcp-gateway create --name NAME --config FILE [--start]
-  cli2mcp-gateway get <id>
-  cli2mcp-gateway start|stop|restart <id>
-  cli2mcp-gateway update <id> --config FILE
-  cli2mcp-gateway rename <id> <name>
-  cli2mcp-gateway delete <id>
-  cli2mcp-gateway logs <id> [--tail N] [--follow]
-
-serve is the foreground server mode. The other commands manage local
-HTTP gateway instances through the runtime daemon.
-
-For a CLI service in tool_mode: dual / triple (or legacy CLI_DUAL_TOOL_MODE),
-the synthetic _run MCP tool accepts a Gateway-only responseMode argument:
-  Prefer structured for expected JSON (e.g. --output json / --format json / --with-content when JSON is expected), text for plain text, and mcp for known native envelopes.
-  auto uses per-service auto_json selection or legacy compatibility; with auto_json off, select structured when JSON fields are needed.
-  responseMode is Gateway-only, never a CLI argument; native envelopes take precedence. Do not automatically retry uncertain writes.
-It is not a CLI flag and is never forwarded to the wrapped command. See the
-_run tool description and input schema for exact result/error semantics.
-The wrapped CLI's own --help continues to describe its commandPath/args only.`);
+Run either command with --help for details.`);
 }
 
 function option(name, fallback = undefined, argv = args) {
@@ -113,18 +90,18 @@ async function run() {
   if (command === "config") {
     const subcommand = args[1];
     const rest = subcommand?.startsWith("-") ? args.slice(1) : args.slice(2);
-    inspectConfig(subcommand, parseGatewayOptions(rest, ["config-file", "config", "env-dir"]));
+    inspectConfig(subcommand, parseGatewayOptions(rest, ["config-file", "config", "env-dir"]), prefix);
     return;
   }
   if (command === "box") {
     const [subcommand, ref, ...rest] = args.slice(1);
     if (!subcommand || subcommand === "--help" || subcommand === "-h") {
-      console.log("Usage: cli2mcp-gateway box up --config-file FILE | list | logs NAME|ID | start|stop|restart NAME|ID");
+      console.log(`Usage: ${prefix} box up --config-file FILE | list | logs NAME|ID | start|stop|restart NAME|ID`);
       return;
     }
     if (subcommand === "up") {
       const opts = parseGatewayOptions(args.slice(2), ["config-file", "config"]);
-      if (opts.help) { console.log("Usage: cli2mcp-gateway box up --config-file FILE"); return; }
+      if (opts.help) { console.log(`Usage: ${prefix} box up --config-file FILE`); return; }
       const configPath = resolve(required(opts.configPath, "--config-file is required"));
       print(await callRuntime("up", { configPath }));
       return;

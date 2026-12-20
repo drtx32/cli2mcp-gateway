@@ -15,7 +15,9 @@ const HELP = `Usage:
 const SERVER_HELP = `Usage:
   cli2mcp-gateway server serve [--config-file FILE] [--http|--stdio]
   cli2mcp-gateway server pair --workspace <workspace>
-  cli2mcp-gateway server revoke <client-id>`;
+  cli2mcp-gateway server revoke <client-id>
+  cli2mcp-gateway server box up|list|logs|start|stop|restart
+  cli2mcp-gateway server config check|list`;
 const messages = {
   invalid_code: "invalid or expired pairing code; ask the gateway operator for a fresh code",
   pairing_required: "pairing expired or revoked; run client pair again",
