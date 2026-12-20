@@ -64,6 +64,23 @@ function writeStore(path, clients) {
   }
 }
 
+// Verify the exact operations used by persistence without touching the store.
+// This catches a read-only parent even when an existing store is readable.
+function assertStoreWritable(path) {
+  const probePath = `${path}.${process.pid}.${randomUUID()}.probe`;
+  const replacementPath = `${probePath}.replacement`;
+  try {
+    writeFileSync(probePath, "probe", { mode: 0o600, flag: "wx" });
+    writeFileSync(replacementPath, "replace", { mode: 0o600, flag: "wx" });
+    renameSync(probePath, replacementPath);
+  } catch (error) {
+    throw fail(path, "parent directory cannot create and atomically replace files", error);
+  } finally {
+    try { unlinkSync(probePath); } catch { /* best effort cleanup */ }
+    try { unlinkSync(replacementPath); } catch { /* best effort cleanup */ }
+  }
+}
+
 /** Load and maintain an optional local-only dynamic client registry. */
 export function openOAuthClientStore(filePath, { maxAgeDays = 3650, now = Date.now() } = {}) {
   if (!filePath) return null;
@@ -74,6 +91,7 @@ export function openOAuthClientStore(filePath, { maxAgeDays = 3650, now = Date.n
 
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    assertStoreWritable(path);
     if (!existsSync(path)) writeStore(path, []);
     const clients = readStore(path);
     const maxAgeMs = maxAgeDays * 86400_000;
