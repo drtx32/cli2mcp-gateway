@@ -153,6 +153,7 @@ const ServiceBase = z.object({
     follow_symlinks: z.boolean().optional().default(false),
     allow_hidden_files: z.boolean().optional().default(false),
     allow_extract: z.boolean().optional(),
+    allow_upload: z.boolean().optional(),
   }).optional(),
 });
 
