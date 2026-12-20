@@ -4,12 +4,16 @@ import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { instanceStderrFile, instanceStdoutFile } from "./runtime/paths.mjs";
 import { callRuntime } from "./runtime/client.mjs";
 
+// Normalize only the new server alias so the existing parser sees identical argv.
+if (process.argv[2] === "server" && process.argv[3] === "serve") process.argv.splice(2, 1);
 const args = process.argv.slice(2);
 const command = args[0];
 
 function usage() {
   console.log(`Usage:
   cli2mcp-gateway serve [--config-file FILE] [--http|--stdio]
+  cli2mcp-gateway server serve|pair|revoke
+  cli2mcp-gateway client pair|list|workspace
   cli2mcp-gateway config check|list --config-file FILE
   cli2mcp-gateway box up --config-file FILE
   cli2mcp-gateway box list
@@ -101,6 +105,11 @@ async function run() {
     return;
   }
 
+  if (command === "server" || command === "client") {
+    const { runTransferCli } = await import("./workspace-transfer-cli.mjs");
+    await runTransferCli(command, args.slice(1));
+    return;
+  }
   if (command === "config") {
     const subcommand = args[1];
     const rest = subcommand?.startsWith("-") ? args.slice(1) : args.slice(2);

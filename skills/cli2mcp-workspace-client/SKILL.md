@@ -1,0 +1,12 @@
+---
+name: cli2mcp-workspace-client
+description: Pair an installed CLI2MCP Gateway client to an authorized gateway and transfer a local file into the paired remote workspace. Use when an existing remote MCP tool needs a file that is currently on your computer.
+---
+
+# Send a local file to a paired workspace
+
+1. For a new or expired pairing, run `cli2mcp-gateway client pair https://gateway.example`. Enter the operator's one-time code at the prompt, not in command arguments or a log.
+2. Run `cli2mcp-gateway client list` to identify the authorized workspace. Use `cli2mcp-gateway client workspace ls wechat` to see files uploaded by this pairing.
+3. Run `cli2mcp-gateway client workspace push wechat ./cover.png`, replacing the workspace and local path as needed. A successful JSON result contains `path`, `sha256` and `expiresAt`. Use the returned `path` with the existing workspace tool. If the downstream command needs an absolute path, get the remote root with the existing workspace tool's `dir` operation and join it with `path` on the remote side. Do not pass the local Mac path or the bare `fileId` to that tool.
+
+If the transfer feature is unavailable, ask the gateway operator; existing MCP calls are unaffected. If the client is paired to the wrong workspace or the token was revoked, pair again with the correct workspace. After a timeout, check `workspace ls` before retrying; the server may already have stored the file. Successful transfer does not authorize downstream writes or publication.
