@@ -520,6 +520,8 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
     process.exit(1);
   }
   if (workspaceRuntime) {
+    // Upload is for wrapped CLIs that consume Gateway-local files, not upstream MCP relays.
+    workspaceRuntime.allowUpload &&= svc.adapter === "cli";
     const cliNamespace = svc.adapter === "cli"
       ? svc.command.replace(/^.*\//, "").replace(/[^A-Za-z0-9_-]/g, "_")
       : serviceName;
