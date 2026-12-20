@@ -259,6 +259,7 @@ test("one-use workspace tickets accept raw uploads without a paired client", { s
   await withSession(f.port, { token }, async ({ listTools, callTool }) => {
     const tool = (await listTools()).tools.find(tool => tool.name.includes("first") && tool.name.endsWith("_workspace"));
     const got = await callTool(tool.name, { subcommand: "read", path: saved.path });
+    assert.ok(got.result && !got.result.isError, JSON.stringify(got));
     const image = got.result.content.find(part => part.type === "image");
     assert.equal(image.data, storedPng.toString("base64"));
   });
