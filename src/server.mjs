@@ -769,8 +769,8 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       responseMode: callArgs.responseMode || "auto",
       legacyJsonOutput: jsonOutputRequested(callArgs.args),
       autoJson: svc.auto_json === true,
-      fail: (kind, message) => cliFailure(kind, message, {
-        stdoutBytes, stderrBytes, exitCode: r.exitCode, elapsedMs,
+      fail: (kind, message, details = {}) => cliFailure(kind, message, {
+        stdoutBytes, stderrBytes, exitCode: r.exitCode, elapsedMs, ...details,
       }),
     });
   }
@@ -979,8 +979,8 @@ function createServer() {
           text,
           responseMode: "auto",
           legacyJsonOutput: jsonOutputRequested(argv),
-          fail: (kind, message) => cliFailure(kind, message, {
-            stdoutBytes, stderrBytes, exitCode: r.exitCode, elapsedMs,
+          fail: (kind, message, details = {}) => cliFailure(kind, message, {
+            stdoutBytes, stderrBytes, exitCode: r.exitCode, elapsedMs, ...details,
           }),
         });
     });
