@@ -6,8 +6,8 @@ import { resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 const node = process.execPath;
 
-test("Gateway executable help explains responseMode belongs to the MCP Gateway", () => {
-  const output = execFileSync(node, [resolve(root, "bin/cli2mcp-gateway.cjs"), "--help"], { encoding: "utf8" });
+test("Gateway server help explains responseMode belongs to the MCP Gateway", () => {
+  const output = execFileSync(node, [resolve(root, "bin/cli2mcp-gateway.cjs"), "server", "--help"], { encoding: "utf8" });
   assert.match(output, /Gateway-only responseMode/);
   assert.match(output, /not a CLI flag/);
   assert.match(output, /_run tool description and input schema/);

@@ -17,7 +17,14 @@ const SERVER_HELP = `Usage:
   cli2mcp-gateway server pair --workspace <workspace>
   cli2mcp-gateway server revoke <client-id>
   cli2mcp-gateway server box up|list|logs|start|stop|restart
-  cli2mcp-gateway server config check|list`;
+  cli2mcp-gateway server config check|list
+
+For CLI services in dual or triple tool mode, the MCP _run tool accepts a
+Gateway-only responseMode argument; use structured for JSON, text for plain
+output, mcp for a known native envelope, or auto for the service default.
+It is not a CLI flag and is never forwarded to the wrapped command.
+See the _run tool description and input schema for details. The wrapped CLI's own --help
+describes only its commandPath/args. Do not automatically retry uncertain writes.`;
 const messages = {
   invalid_code: "invalid or expired pairing code; ask the gateway operator for a fresh code",
   pairing_required: "pairing expired or revoked; run client pair again",
