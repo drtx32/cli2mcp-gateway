@@ -77,3 +77,33 @@ test("LaunchAgent plist uses an escaped argv and private runtime", async () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   }
 });
+
+test("managed restart recovers the same user's socket after SIGKILL but preserves a live listener or non-socket file", {
+  skip: process.platform === "win32" || !process.getuid?.(), timeout: 30000,
+}, async () => {
+  const dir = await mkdtemp(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "gw-crash-"));
+  const env = { ...process.env, CLI2MCP_RUNTIME_HOME: dir, CLI2MCP_RUNTIME_PORT: "1" };
+  const ctl = (...args) => exec(process.execPath, [bin, "server", "daemon", ...args], { env });
+  const bare = () => exec(process.execPath, [bin, "runtime-daemon"], { env: { ...env, CLI2MCP_RUNTIME_UNIX: "1" } });
+  const sock = join(dir, "daemon-control", "runtime.sock");
+  try {
+    const first = JSON.parse((await ctl("start")).stdout);
+    await assert.rejects(bare(), /already listening/);
+    assert.equal(JSON.parse((await ctl("status")).stdout).pid, first.pid);
+    process.kill(first.pid, "SIGKILL");
+    for (let i = 0; i < 50; i++) {
+      if (!JSON.parse((await ctl("status").catch(() => ({ stdout: '{"running":true}' }))).stdout).running) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok((await stat(sock)).isSocket());
+    const restarted = JSON.parse((await ctl("start")).stdout);
+    assert.notEqual(restarted.pid, first.pid);
+    assert.equal(JSON.parse((await ctl("stop")).stdout).running, false);
+    await writeFile(sock, "preserve this non-socket");
+    await assert.rejects(bare(), /unowned or invalid daemon socket/);
+    assert.ok((await stat(sock)).isFile());
+  } finally {
+    await ctl("stop").catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
