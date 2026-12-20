@@ -235,6 +235,7 @@ export async function runRuntimeDaemon() {
   log("runtime daemon starting on " + (useUnix ? "a private user socket" : HOST + ":" + PORT));
   let winKey;
   const server = createServer(winManaged ? socket => handleWinConnection(socket, winKey, (method, params) => {
+    if (method === "runtime_status") return invoke(method, params);
     if (method === "runtime_stop") {
       operations.close();
       setTimeout(() => { void shutdown("authenticated Windows stop"); }, 50);

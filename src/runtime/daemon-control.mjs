@@ -364,7 +364,7 @@ async function windowsStop() {
         try { process.kill(before.pid,0); }
         catch(e) { if (e.code==="ESRCH") return {running:false}; throw e; }
       }
-    } catch(e) { if(e.code!=="ECONNRESET")throw e; }
+    } catch(e) { if(e.code!=="ECONNRESET" && e.code!=="EPIPE")throw e; }
     await sleep(350);
   }
   throw new Error("Windows daemon did not confirm shutdown");
