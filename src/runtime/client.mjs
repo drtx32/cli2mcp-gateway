@@ -4,6 +4,7 @@ import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
+import { hasWinControl, requestWin } from "./windows-control.mjs";
 import { RUNTIME_PID, DAEMON_SOCKET, assertPrivateControlDir } from "./paths.mjs";
 
 const HOST = "127.0.0.1";
@@ -24,7 +25,7 @@ function endpoint() {
   return { host: HOST, port: PORT };
 }
 
-export function request(method, params = {}, timeoutMs = 30_000) {
+export function requestLegacy(method, params = {}, timeoutMs = 30_000) {
   return new Promise((resolvePromise, reject) => {
     const socket = createConnection(endpoint());
     let buffer = "";
@@ -60,6 +61,10 @@ export function request(method, params = {}, timeoutMs = 30_000) {
   });
 }
 
+export function request(method, params = {}, timeoutMs = 30_000) {
+  return hasWinControl() ? requestWin(method, params, timeoutMs) : requestLegacy(method, params, timeoutMs);
+}
+
 export async function waitUntilReady(timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
@@ -75,12 +80,12 @@ export async function waitUntilReady(timeoutMs = 10_000) {
   throw new Error("timed out waiting for runtime daemon: " + (lastError?.message || "unknown error"));
 }
 
-export function spawnDaemon({ privateSocket = false } = {}) {
+export function spawnDaemon({ privateSocket = false, windowsManaged = false } = {}) {
   const child = spawn(process.execPath, [daemonEntry, "--foreground"], {
     detached: true,
     windowsHide: true,
     stdio: "ignore",
-    env: { ...process.env, ...(privateSocket ? { CLI2MCP_RUNTIME_UNIX: "1" } : {}) },
+    env: { ...process.env, ...(privateSocket ? { CLI2MCP_RUNTIME_UNIX: "1" } : {}), ...(windowsManaged ? { CLI2MCP_RUNTIME_WIN: "1" } : {}) },
   });
   child.unref();
 }
@@ -90,6 +95,7 @@ export async function ensureDaemon() {
     await request("runtime_status");
     return;
   } catch {}
+  if (hasWinControl()) throw new Error("managed runtime is stopped; run cli2mcp-gateway server daemon start");
   if (process.platform !== "win32") {
     try {
       assertPrivateControlDir();

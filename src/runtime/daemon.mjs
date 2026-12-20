@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, unli
 import { createConnection, createServer } from "node:net";
 import { resolve } from "node:path";
 
+import { winManaged, winPipe, publishWinKey, handleWinConnection } from "./windows-control.mjs";
 import { loadBoxConfig, configSummary } from "../box-config.mjs";
 import { RUNTIME_LOG, RUNTIME_PID, DAEMON_SOCKET, assertPrivateControlDir, ensureRuntimeDirs } from "./paths.mjs";
 import {
@@ -64,8 +65,8 @@ async function invoke(method, params = {}) {
       return {
         ok: true,
         pid: process.pid,
-        port: useUnix ? null : PORT,
-        mode: useUnix ? "private-socket" : "legacy",
+        port: useUnix || winManaged ? null : PORT,
+        mode: winManaged ? "windows-private" : useUnix ? "private-socket" : "legacy",
         registry: listInstances().length,
       };
     case "list":
@@ -223,7 +224,14 @@ export async function runRuntimeDaemon() {
     await clearStalePrivateSocket();
   }
   log("runtime daemon starting on " + (useUnix ? "a private user socket" : HOST + ":" + PORT));
-  const server = createServer(handleConnection);
+  let winKey;
+  const server = createServer(winManaged ? socket => handleWinConnection(socket, winKey, (method, params) => {
+    if (method === "runtime_stop") {
+      setTimeout(() => { void shutdown("authenticated Windows stop"); }, 50);
+      return { stopping: true, pid: process.pid };
+    }
+    return exclusive(() => invoke(method, params));
+  }) : handleConnection);
 
   let stopping;
   const shutdown = signal => {
@@ -247,9 +255,14 @@ export async function runRuntimeDaemon() {
 
   await new Promise((resolvePromise, reject) => {
     server.once("error", reject);
-    if (useUnix) server.listen(DAEMON_SOCKET, resolvePromise);
+    if (winManaged) server.listen(winPipe, resolvePromise);
+    else if (useUnix) server.listen(DAEMON_SOCKET, resolvePromise);
     else server.listen(PORT, HOST, resolvePromise);
   });
+  if (winManaged) {
+    try { winKey = publishWinKey(); }
+    catch (e) { server.close(); throw e; }
+  }
   writeFileSync(RUNTIME_PID, String(process.pid) + "\n", { encoding: "utf8", mode: 0o600 });
   log("runtime daemon ready");
   await new Promise(resolvePromise => server.once("close", resolvePromise));

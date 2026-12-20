@@ -3,7 +3,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSyn
 import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { request, spawnDaemon, waitUntilReady } from "./client.mjs";
+import { requestWin } from "./windows-control.mjs";
+import { request, requestLegacy, spawnDaemon, waitUntilReady } from "./client.mjs";
 import { RUNTIME_ROOT, RUNTIME_PID, DAEMON_SOCKET } from "./paths.mjs";
 
 const HELP = `Usage:
@@ -300,6 +301,7 @@ export async function runDaemonCli(args) {
     await autostart(args[1]); return;
   }
   if (args.length !== 1) throw new Error(HELP);
+  if (process.platform === "win32") { await runWindowsLifecycle(args[0]); return; }
   switch (args[0]) {
     case "status": emit(await status()); break;
     case "start": emit(await start()); break;
@@ -307,4 +309,57 @@ export async function runDaemonCli(args) {
     case "restart": await stop(); emit(await start()); break;
     default: throw new Error(HELP);
   }
+}
+
+function isOfflineWindows(e) {
+  return e.code === "ENOENT" || e.code === "ECONNREFUSED";
+}
+async function windowsStatus() {
+  try {
+    const current = await requestWin("runtime_status", {}, 4000);
+    if (current?.mode !== "windows-private") throw new Error("unrecognized Windows daemon");
+    return { running: true, ...current };
+  } catch (e) {
+    if (!isOfflineWindows(e)) throw e;
+    return { running: false };
+  }
+}
+async function windowsStart() {
+  const current = await windowsStatus();
+  if (current.running) return current;
+  try {
+    await requestLegacy("runtime_status", {}, 1000);
+    throw new Error("legacy daemon is running; use its existing supervisor first");
+  } catch (e) { if (!isOfflineWindows(e)) throw e; }
+  spawnDaemon({windowsManaged:true});
+  const deadline = Date.now()+30000;
+  while(Date.now()<deadline) {
+    try { const r=await windowsStatus(); if(r.running)return r; }
+    catch(e) { if(e.code!=="ECONNRESET")throw e; }
+    await sleep(350);
+  }
+  throw new Error("could not verify a private Windows daemon");
+}
+async function windowsStop() {
+  const before=await windowsStatus();
+  if(!before.running)return before;
+  if (!(await requestWin("runtime_stop",{},4000)).stopping) throw new Error("Windows daemon did not confirm shutdown");
+  const deadline=Date.now()+30000;
+  while(Date.now()<deadline) {
+    try {
+      if(!(await windowsStatus()).running) {
+        try { process.kill(before.pid,0); }
+        catch(e) { if (e.code==="ESRCH") return {running:false}; throw e; }
+      }
+    } catch(e) { if(e.code!=="ECONNRESET")throw e; }
+    await sleep(350);
+  }
+  throw new Error("Windows daemon did not confirm shutdown");
+}
+async function runWindowsLifecycle(action) {
+  if(action==="status") emit(await windowsStatus());
+  else if(action==="start") emit(await windowsStart());
+  else if(action==="stop") emit(await windowsStop());
+  else if(action==="restart") {await windowsStop();emit(await windowsStart());}
+  else throw new Error(HELP);
 }
