@@ -207,7 +207,12 @@ async function awaitDown(pid) {
   for (let i = 0; i < 70; i++) {
     let running;
     try { running = (await status()).running; }
-    catch (e) { if (e.code !== "ECONNRESET") throw e; await sleep(150); continue; }
+    catch (e) {
+      // The listener can close after connect but before the shutdown probe writes.
+      if (e.code !== "ECONNRESET" && e.code !== "EPIPE") throw e;
+      await sleep(150);
+      continue;
+    }
     if (!running && !existsSync(DAEMON_SOCKET)) {
       try { process.kill(pid, 0); } catch (e) { if (e.code === "ESRCH") return; throw e; }
     }
