@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs
 import { extname, join } from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline/promises";
+import { MEDIA_LIMITS } from "./workspace-media.mjs";
 import { callTransferAdmin, TRANSFER_PATH } from "./workspace-transfer.mjs";
 
 const HELP = `Usage:
@@ -15,11 +16,20 @@ const SERVER_HELP = `Usage:
   cli2mcp-gateway server serve [--config-file FILE] [--http|--stdio]
   cli2mcp-gateway server pair --workspace <workspace>
   cli2mcp-gateway server revoke <client-id>`;
-const MAX_FILE = 8 * 1024 * 1024;
 const messages = {
   invalid_code: "invalid or expired pairing code; ask the gateway operator for a fresh code",
   pairing_required: "pairing expired or revoked; run client pair again",
   workspace_not_authorized: "this client is not paired to that workspace",
+  media_not_allowed: "file type is not allowed for this workspace",
+  invalid_wav: "export as an uncompressed PCM WAV (mono/stereo, up to 120 seconds)",
+  invalid_mp4: "export as a Fast Start MP4 (H.264 or HEVC, optional AAC, up to 30 seconds)",
+  media_unavailable: "gateway MP4 validation is unavailable; contact the operator",
+  upload_integrity: "upload bytes or checksum did not match; no file was accepted",
+  upload_already_exists: "an upload with this ID already exists; check client workspace ls",
+  storage_integrity: "gateway could not verify the stored bytes; no file was accepted",
+  invalid_png: "file is not a valid PNG",
+  unsupported_png: "export as a non-interlaced, single-frame PNG",
+  png_dimensions: "PNG exceeds the decoded image limits",
   file_too_large: "file exceeds the server upload limit",
   upload_busy: "gateway is busy; retry after checking client workspace ls",
   inbox_quota: "gateway upload inbox is full",
@@ -80,8 +90,8 @@ async function persist(state) {
   finally { await unlink(tmp).catch(() => {}); }
 }
 
-async function call(url, route, { token, method = "GET", contentType, body } = {}) {
-  const headers = { Accept: "application/json" };
+async function call(url, route, { token, method = "GET", contentType, body, manifest } = {}) {
+  const headers = { Accept: "application/json", ...manifest };
   if (token) headers.Authorization = "Bearer " + token;
   if (contentType) headers["Content-Type"] = contentType;
   const res = await fetch(url + TRANSFER_PATH + route, {
@@ -100,12 +110,12 @@ async function call(url, route, { token, method = "GET", contentType, body } = {
   return value;
 }
 
-async function readUpload(path) {
+async function readUpload(path, limit) {
   if (!(await lstat(path)).isFile()) throw new Error("choose a regular local file");
   const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > MAX_FILE || stat.size === 0) throw new Error("upload must be a regular file from 1 byte to 8 MiB");
+    if (!stat.isFile() || stat.size > limit || stat.size === 0) throw new Error("upload must be a regular file from 1 byte to " + limit + " bytes");
     const data = Buffer.alloc(stat.size);
     let position = 0;
     while (position < data.length) {
@@ -169,12 +179,27 @@ export async function runTransferCli(command, args) {
       return;
     }
     if (a === "push" && c) {
-      const body = await readUpload(c);
-      const result = await call(url, route + "?ext=" + encodeURIComponent(extname(c).toLowerCase()), {
-        token, method: "POST", contentType: "application/octet-stream", body,
-      });
-      if (result.bytes !== body.length || result.sha256 !== createHash("sha256").update(body).digest("hex")) {
-        throw new Error("gateway did not confirm the expected file hash; check workspace ls before retrying");
+      const kind = extname(c).toLowerCase().slice(1);
+      if (!Object.hasOwn(MEDIA_LIMITS, kind)) throw new Error(messages.media_not_allowed);
+      const { limits } = await call(url, "/workspaces", { token });
+      if (!limits || !Object.hasOwn(limits, kind) || !Number.isSafeInteger(limits[kind]) || limits[kind] < 1) {
+        throw new Error(messages.media_not_allowed);
+      }
+      const body = await readUpload(c, Math.min(MEDIA_LIMITS[kind], limits[kind]));
+      const id = randomUUID();
+      const digest = createHash("sha256").update(body).digest("hex");
+      let result;
+      try {
+        result = await call(url, route + "?ext=." + kind, {
+          token, method: "POST", contentType: "application/octet-stream", body,
+          manifest: { "X-Upload-Id": id, "X-Upload-Bytes": String(body.length), "X-Upload-Sha256": digest },
+        });
+      } catch (err) {
+        throw new Error(err.message + " (upload ID: " + id + ")");
+      }
+      if (result.fileId !== id || result.mediaType !== kind || result.sourceBytes !== body.length || result.sourceSha256 !== digest ||
+          !/^[0-9a-f]{64}$/.test(result.sha256 ?? "")) {
+        throw new Error("gateway did not confirm the expected upload; check workspace ls for upload ID " + id);
       }
       json(result);
       return;

@@ -1,16 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { request } from "node:http";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
 import { startGateway, withSession, postJson, projectRoot } from "./_aggregate-helpers.mjs";
+import { fixturePng, pngChunk } from "../test-fixtures/workspace-png.mjs";
+import { canonicalizeWorkspacePng } from "../src/workspace-png.mjs";
 import { TRANSFER_PATH } from "../src/workspace-transfer.mjs";
 
 const token = "fixture-mcp-token-only";
-const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+epL8AAAAASUVORK5CYII=", "base64");
+const png = fixturePng({ extra: [pngChunk("tEXt", Buffer.from("Comment\0test marker"))] });
+const storedPng = canonicalizeWorkspacePng(png);
 async function freePort() {
   const listener = createServer();
   await new Promise(done => listener.listen(0, "127.0.0.1", done));
@@ -68,7 +72,7 @@ test("legacy serve is unchanged by default; new client degrades clearly", { skip
   });
 });
 
-test("installed entry: admin pair, client push, existing MCP consumes the exact PNG, admin revoke", { skip: process.platform === "win32" }, async t => {
+test("installed entry: admin pair, client push, existing MCP consumes the normalized PNG, admin revoke", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t, true);
   const existing = join(f.dir, "first", "keep.txt");
   await writeFile(existing, "existing workspace material");
@@ -83,20 +87,53 @@ test("installed entry: admin pair, client push, existing MCP consumes the exact 
   const clientStatePath = join(f.credentials, "pairing.json");
   assert.equal((await lstat(clientStatePath)).mode & 0o777, 0o600);
   const state = JSON.parse(await readFile(clientStatePath, "utf8"));
-  const headers = { Authorization: "Bearer " + state.token, "Content-Type": "application/octet-stream" };
+  const hash = body => createHash("sha256").update(body).digest("hex");
+  const headers = (body, options = {}) => ({
+    Authorization: "Bearer " + (options.token ?? state.token),
+    "Content-Type": "application/octet-stream",
+    "X-Upload-Id": options.id ?? randomUUID(),
+    "X-Upload-Bytes": String(options.bytes ?? body.length),
+    "X-Upload-Sha256": options.sha ?? hash(body),
+  });
   const filesUrl = f.origin + TRANSFER_PATH + "/workspaces/";
-  assert.equal((await fetch(filesUrl + "second/files", { method: "POST", headers, body: png })).status, 403);
-  assert.equal((await fetch(filesUrl + "first/files", { method: "POST", headers, body: Buffer.alloc(129) })).status, 413);
-  assert.equal((await fetch(filesUrl + "first/files", { method: "POST", headers: {
-    ...headers, Authorization: "Bearer " + token,
-  }, body: png })).status, 401);
+  const postFile = async (workspace, ext, body, options) => {
+    const res = await fetch(filesUrl + workspace + "/files?ext=" + ext, { method: "POST", headers: headers(body, options), body });
+    return { status: res.status, body: await res.json() };
+  };
+  assert.equal((await postFile("second", ".png", png)).status, 403);
+  assert.equal((await postFile("first", ".png", Buffer.alloc(129))).status, 413);
+  assert.equal((await postFile("first", ".png", png, { token })).status, 401);
   assert.equal((await postJson(f.port, "/mcp", {}, { token: state.token })).status, 401);
+  for (const [ext, body] of [
+    [".sh", Buffer.from("text file")],
+    [".mp4", Buffer.from("not enabled in first")],
+    [".png", Buffer.from("not a PNG")],
+    [".png", Buffer.concat([png, Buffer.from("trailing bytes")])],
+  ]) assert.equal((await postFile("first", ext, body)).status, 415);
+  assert.equal((await postFile("first", ".png", png, { sha: "0".repeat(64) })).body.error, "upload_integrity");
+  assert.equal((await postFile("first", ".png", png, { bytes: png.length + 1 })).body.error, "upload_integrity");
+  const interrupted = randomUUID();
+  await new Promise(resolve => {
+    const wire = request(filesUrl + "first/files?ext=.png", {
+      method: "POST", headers: { ...headers(png, { id: interrupted }), "Content-Length": png.length },
+    });
+    wire.on("error", resolve);
+    wire.write(png.subarray(0, 12), () => wire.destroy());
+  });
+  assert.equal(JSON.parse((await f.cli("client", "workspace", "ls", "first")).stdout).files.length, 0);
+  const wrongType = join(f.dir, "test.txt");
+  await writeFile(wrongType, "visible text");
+  await assert.rejects(f.cli("client", "workspace", "push", "first", wrongType), /file type is not allowed/);
   const pushed = JSON.parse((await f.cli("client", "workspace", "push", "first", f.photo)).stdout);
   assert.match(pushed.path, /^gateway-uploads\/.+\.png$/);
-  assert.equal(pushed.sha256, createHash("sha256").update(png).digest("hex"));
-  assert.deepEqual(await readFile(join(f.dir, "first", pushed.path)), png);
+  assert.equal(pushed.sourceSha256, createHash("sha256").update(png).digest("hex"));
+  assert.equal(pushed.sha256, createHash("sha256").update(storedPng).digest("hex"));
+  const stored = join(f.dir, "first", pushed.path);
+  assert.deepEqual(await readFile(stored), storedPng);
+  assert.equal((await lstat(stored)).mode & 0o777, 0o600);
   const reupload = JSON.parse((await f.cli("client", "workspace", "push", "first", f.photo)).stdout);
   assert.notEqual(pushed.path, reupload.path);
+  assert.equal((await postFile("first", ".png", png, { id: pushed.fileId })).status, 409);
   assert.equal(JSON.parse((await f.cli("client", "workspace", "ls", "first")).stdout).files.length, 2);
   await assert.rejects(f.cli("client", "workspace", "push", "first", f.photo), /workspace does not have room/);
   assert.equal(await readFile(existing, "utf8"), "existing workspace material");
@@ -106,7 +143,7 @@ test("installed entry: admin pair, client push, existing MCP consumes the exact 
     assert.ok(tool, JSON.stringify(tools));
     const got = await callTool(tool.name, { subcommand: "read", path: pushed.path });
     const image = got.result.content.find(part => part.type === "image");
-    assert.equal(image?.data, png.toString("base64"), JSON.stringify(got));
+    assert.equal(image?.data, storedPng.toString("base64"), JSON.stringify(got));
   });
   assert.equal(JSON.parse((await f.cli("server", "revoke", clientId)).stdout).revoked, true);
   await assert.rejects(f.cli("client", "list"), /pairing expired or revoked/);

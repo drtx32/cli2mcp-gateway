@@ -1282,6 +1282,7 @@ async function runHttp() {
   const closeTransfer = await configureWorkspaceTransfer(app, perServiceWorkspace, {
     workspaceNames,
     socketPath: process.env.CLI2MCP_TRANSFER_SOCKET,
+    mediaFormats: process.env.CLI2MCP_TRANSFER_MEDIA,
   });
 
   // ----- 5.3 Routes -----
