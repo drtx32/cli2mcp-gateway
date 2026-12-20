@@ -45,3 +45,29 @@ test("Windows private daemon lifecycle refuses requests with no valid credential
     await rm(root,{recursive:true,force:true});
   }
 });
+
+test("Windows logon task runs the disposable daemon and disables cleanly", {
+  skip:process.platform!=="win32" || process.env.CLI2MCP_TEST_WINDOWS_TASK!=="1", timeout:150000,
+}, async()=>{
+  const root=await mkdtemp(join(tmpdir(),"gw-win-autostart-"));
+  const env={...process.env,CLI2MCP_RUNTIME_HOME:root,CLI2MCP_RUNTIME_PORT:"1"};
+  const run=async (...args)=>JSON.parse((await exec(process.execPath,[bin,"server","daemon",...args],{env,timeout:90000})).stdout);
+  try {
+    assert.equal((await run("autostart","status")).installed,false);
+    assert.equal((await run("autostart","enable")).running,true);
+    const state=await run("autostart","status");
+    assert.equal(state.enabled,true);
+    assert.equal(state.state,"Running");
+    const pid=(await run("status")).pid;
+    assert.notEqual((await run("restart")).pid,pid);
+    assert.equal((await run("autostart","disable")).enabled,false);
+    assert.equal((await run("autostart","status")).enabled,false);
+    assert.equal((await run("status")).running,false);
+  } finally {
+    await run("autostart","disable").catch(()=>{});
+    await run("stop").catch(()=>{});
+    const script="import {windowsTask} from "+JSON.stringify(new URL("../src/runtime/windows-autostart.mjs",import.meta.url).href)+";windowsTask('remove');";
+    await exec(process.execPath,["--input-type=module","-e",script],{env});
+    await rm(root,{recursive:true,force:true});
+  }
+});

@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSyn
 import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
+import { windowsTask } from "./windows-autostart.mjs";
 import { requestWin } from "./windows-control.mjs";
 import { request, requestLegacy, spawnDaemon, waitUntilReady } from "./client.mjs";
 import { RUNTIME_ROOT, RUNTIME_PID, DAEMON_SOCKET } from "./paths.mjs";
@@ -13,7 +14,8 @@ const HELP = `Usage:
 
 These commands manage the Box runtime, not standalone Gateway services.
 Stopping it also stops its Boxes. Starting it does not resume stopped Boxes.
-Autostart uses Linux systemd (never changes user linger) or macOS launchd (at user login).`;
+Autostart uses Linux systemd (no linger changes), macOS launchd, or Windows Task Scheduler.
+macOS and Windows autostart runs after the user logs in.`;
 const UNIT = "cli2mcp-runtime.service";
 const SIGNATURE = "# Managed by cli2mcp-gateway server daemon\n";
 const emit = data => console.log(JSON.stringify(data, null, 2));
@@ -298,7 +300,9 @@ export async function runDaemonCli(args) {
     console.log(HELP); return;
   }
   if (args[0] === "autostart" && args.length === 2) {
-    await autostart(args[1]); return;
+    if (process.platform === "win32") await windowsAutostart(args[1]);
+    else await autostart(args[1]);
+    return;
   }
   if (args.length !== 1) throw new Error(HELP);
   if (process.platform === "win32") { await runWindowsLifecycle(args[0]); return; }
@@ -331,7 +335,11 @@ async function windowsStart() {
     await requestLegacy("runtime_status", {}, 1000);
     throw new Error("legacy daemon is running; use its existing supervisor first");
   } catch (e) { if (!isOfflineWindows(e)) throw e; }
-  spawnDaemon({windowsManaged:true});
+  if (windowsTask("status").enabled) windowsTask("start");
+  else spawnDaemon({windowsManaged:true});
+  return waitWindowsReady();
+}
+async function waitWindowsReady() {
   const deadline = Date.now()+30000;
   while(Date.now()<deadline) {
     try { const r=await windowsStatus(); if(r.running)return r; }
@@ -362,4 +370,34 @@ async function runWindowsLifecycle(action) {
   else if(action==="stop") emit(await windowsStop());
   else if(action==="restart") {await windowsStop();emit(await windowsStart());}
   else throw new Error(HELP);
+}
+
+async function windowsAutostart(action) {
+  const previous = windowsTask("status");
+  if (action === "status") { emit(previous); return; }
+  if (action === "disable") {
+    if (previous.installed) {
+      windowsTask("disable");
+      if (previous.state === "Running") await windowsStop();
+    }
+    emit({enabled:false});
+    return;
+  }
+  if(action!=="enable")throw new Error(HELP);
+  if ((await windowsStatus()).running && previous.state!=="Running") {
+    throw new Error("stop the existing unsupervised Windows daemon first");
+  }
+  try {
+    windowsTask("enable");
+    if (!(await windowsStatus()).running) await windowsStart();
+    emit({enabled:true,running:true,note:"Starts when this Windows user logs in."});
+  } catch(e) {
+    try {
+      if(!previous.installed||!previous.enabled) {
+        if(windowsTask("status").state==="Running")await windowsStop().catch(()=>{});
+        windowsTask(previous.installed?"disable":"remove");
+      }
+    } catch {}
+    throw e;
+  }
 }
