@@ -319,7 +319,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
 }
 
 export function callTransferAdmin(socketPath, route, payload) {
-  if (pairable.size && !isAbsolute(socketPath ?? "")) throw new Error("set CLI2MCP_TRANSFER_SOCKET to the local admin socket path");
+  if (!isAbsolute(socketPath ?? "")) throw new Error("set CLI2MCP_TRANSFER_SOCKET to the local admin socket path");
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(payload);
     const req = request({ socketPath, path: route, method: "POST", headers: {
