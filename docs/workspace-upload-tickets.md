@@ -1,22 +1,28 @@
 # Upload one file without pairing a client
 
 The paired client remains available for repeated transfers and listing its own
-uploads. For one file, a Gateway operator can issue a short-lived ticket through
-the existing private transfer admin socket. Workspace transfer must already be
-enabled for the target workspace. There is no new public route for issuing
-tickets. Standard MCP bearer credentials and upload tickets are not interchangeable.
+uploads. For one file, configure the Gateway's HTTP service in the box YAML:
 
-On the Gateway host, as the transfer admin:
-
-```sh
-cli2mcp-gateway server upload-ticket --workspace media --type png
+```yaml
+workspace:
+  path: ./workspace
+  allow_upload: true
 ```
 
-The result includes `path`, `token`, `workspace`, `mediaType`, `maxBytes`, and
-`expiresAt` (milliseconds since the Unix epoch). The token must be kept private.
-Give the uploader the HTTPS origin plus the returned path and pass the token
-separately. The path is always `/_cli2mcp/transfer/v1/upload`; use the existing
-transfer prefix in the reverse proxy. Do not put the token in the URL or log it.
+Use an authenticated MCP connection with write permission. The existing
+`<service>_workspace` tool advertises `upload` on configured services only.
+Call it with `{"subcommand":"upload","mediaType":"png"}`. The tool issues a
+ticket for that service's workspace; it does not transmit the file itself. No
+new CLI command, pairing, or server admin socket is needed for this flow.
+
+The response includes `url`, `path`, `token`, `workspace`, `mediaType`,
+`maxBytes`, and `expiresAt` (milliseconds since the Unix epoch). Configure
+`PUBLIC_ENDPOINT` with the externally reachable base URL if using a proxy.
+The path is always `/_cli2mcp/transfer/v1/upload`; use the existing transfer
+prefix in the reverse proxy. Keep the token private, out of URLs and logs.
+By default only PNG is allowed. The existing `CLI2MCP_TRANSFER_MEDIA`
+per-workspace settings can enable the other supported media types. The gateway
+must run as a non-root user. The current paired-client settings are unchanged.
 
 Example for an uploader whose runtime already provides `UPLOAD_TICKET`:
 

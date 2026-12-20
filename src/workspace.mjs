@@ -160,6 +160,7 @@ function buildRuntime(root, cfg, toolMode) {
     followSymlinks: cfg.follow_symlinks === true,
     allowHidden: cfg.allow_hidden_files === true,
     allowExtract: cfg.allow_extract === true,
+    allowUpload: cfg.allow_upload === true,
     maxTotalBytes: numOrPos(cfg.max_total_bytes, DEFAULT_MAX_TOTAL_BYTES),
     maxFileBytes: numOrPos(cfg.max_file_bytes, DEFAULT_MAX_FILE_BYTES),
     maxFiles: numOrPos(cfg.max_files, DEFAULT_MAX_FILES),
@@ -810,14 +811,14 @@ function looksLikeUtf8(bytes) {
  * one tool covers all four operations. Naming and description are designed
  * to match the existing `<cli>_help` / `<cli>_run` synthetic-tool style.
  */
-export function workspaceToolSpec(toolName, allowExtract = false) {
+export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = false) {
   if (typeof toolName !== "string" || !toolName.endsWith("_workspace")) {
     throw new Error("workspace tool name must use the <cli>_workspace namespace");
   }
   return {
     name: toolName,
     description:
-      `Gateway meta-tool: ${allowExtract ? "limited" : "read-only"} access to the managed workspace for this service. Call \`${toolName}(subcommand=\"dir\")\` first when you need an output / save / download path — ` +
+      `Gateway meta-tool: ${allowExtract || allowUpload ? "limited" : "read-only"} access to the managed workspace for this service. Call \`${toolName}(subcommand=\"dir\")\` first when you need an output / save / download path — ` +
       "the gateway returns a canonical absolute path you can pass directly to " +
       "downstream CLI flags (e.g. `--output`, `-o`, `--save`). " +
       "Subcommands: dir (returns the canonical workspace root), " +
@@ -828,13 +829,14 @@ export function workspaceToolSpec(toolName, allowExtract = false) {
       "Reads return UTF-8 text for text-like files and image content blocks for " +
       "PNG / JPEG / GIF / WebP. " +
       (allowExtract ? "extract: unpack a supported archive into a new workspace directory; path and destination must both be relative. " : "") +
+      (allowUpload ? "upload: issue a short-lived POST ticket for a file of the requested mediaType. The MCP call does not send file bytes. " : "") +
       "General writes, copies, moves, execution, and URL downloads are not available here.",
     inputSchema: {
       type: "object",
       properties: {
         subcommand: {
           type: "string",
-          enum: ["dir", "list", "stat", "read", ...(allowExtract ? ["extract"] : [])],
+          enum: ["dir", "list", "stat", "read", ...(allowExtract ? ["extract"] : []), ...(allowUpload ? ["upload"] : [])],
           description: "Required: which workspace operation to run.",
         },
         path: {
@@ -845,6 +847,7 @@ export function workspaceToolSpec(toolName, allowExtract = false) {
             (allowExtract ? " For extract, supply a relative archive path." : ""),
         },
         ...(allowExtract ? { destination: { type: "string", description: "extract only: new, relative destination directory." } } : {}),
+        ...(allowUpload ? { mediaType: { type: "string", enum: ["png", "wav", "mp4"], description: "upload only: file type; subject to this workspace’s allowlist." } } : {}),
         recursive: {
           type: "boolean",
           description: "list only: descend into subdirectories. Default false.",
@@ -914,11 +917,11 @@ export async function callWorkspace(runtime, args, deps = {}) {
  * Describes the four ops, the security model, and the agent workflow. Mirrors
  * the inline style of the gateway's other help output.
  */
-export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = false) {
+export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = false, allowUpload = false) {
   return [
     "Managed workspace for this gateway service.",
     "",
-    allowExtract ? "Read operations plus archive extraction within one workspace." : "Read-only access to a single canonical absolute path.",
+    allowExtract || allowUpload ? "Read operations plus explicitly enabled operations within one workspace." : "Read-only access to a single canonical absolute path.",
     "The gateway never",
     "fetches URLs into this directory and never exposes write/delete/move/copy.",
     "",
@@ -934,6 +937,7 @@ export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = f
       `  ${toolName}(subcommand="extract", path, destination) → { path, files, bytes }`,
       "    Both paths are workspace-relative. Destination must not exist.",
     ] : []),
+    ...(allowUpload ? [`  ${toolName}(subcommand="upload", mediaType="png") → one-time HTTP POST ticket`] : []),
     `  ${toolName}(subcommand="dir")                → { root: "<canonical absolute path>" }`,
     `  ${toolName}(subcommand="list", path?, recursive?) → { entries: [...], truncated, root }`,
     `  ${toolName}(subcommand="stat", path)         → { path, kind, size, mtime, ctime, mode }`,

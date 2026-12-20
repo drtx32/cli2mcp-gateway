@@ -22,7 +22,7 @@ async function freePort() {
   await new Promise(done => listener.close(done));
   return port;
 }
-async function fixture(t, enabled, { maxListEntries } = {}) {
+async function fixture(t, enabled, { maxListEntries, allowUpload } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "gw-xfer-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const port = await freePort();
@@ -40,7 +40,7 @@ services:
     adapter: cli
     command: "${command}"
     tool_mode: triple
-    workspace: {path: ./first, max_file_bytes: 128, max_files: 3${maxListEntries ? `, max_list_entries: ${maxListEntries}` : ""}}
+    workspace: {path: ./first, max_file_bytes: 128, max_files: 3${allowUpload ? ", allow_upload: true" : ""}${maxListEntries ? `, max_list_entries: ${maxListEntries}` : ""}}
   second:
     adapter: cli
     command: "${command}"
@@ -184,13 +184,35 @@ test("upload-ID lookup reconciles uploads beyond max_list_entries", { skip: proc
 });
 
 test("one-use workspace tickets accept raw uploads without a paired client", { skip: process.platform === "win32" }, async t => {
-  const f = await fixture(t, true);
-  const issue = async () => JSON.parse((await f.cli("server", "upload-ticket", "--workspace", "first", "--type", "png")).stdout);
+  const f = await fixture(t, false, { allowUpload: true });
+  await assert.rejects(lstat(f.socket), { code: "ENOENT" });
+  const viaWorkspace = async (fn) => withSession(f.port, { token }, async ({ listTools, callTool }) => {
+    const specs = (await listTools()).tools.filter(tool => tool.name.endsWith("_workspace"));
+    const first = specs.find(tool => tool.name.includes("first"));
+    const second = specs.find(tool => tool.name.includes("second"));
+    return fn(first, second, callTool);
+  });
+  await viaWorkspace(async (first, second, callTool) => {
+    assert.ok(first.inputSchema.properties.subcommand.enum.includes("upload"));
+    assert.ok(!second.inputSchema.properties.subcommand.enum.includes("upload"));
+    const denied = await callTool(second.name, { subcommand: "upload", mediaType: "png" });
+    assert.equal(denied.result.isError, true);
+    const wrongType = await callTool(first.name, { subcommand: "upload", mediaType: "wav" });
+    assert.equal(wrongType.result.isError, true);
+    const wrongScope = await callTool(first.name, { subcommand: "upload", mediaType: "png", workspace: "second" });
+    assert.equal(wrongScope.result.isError, true);
+  });
+  const issue = () => viaWorkspace(async (first, _second, callTool) => {
+    const reply = await callTool(first.name, { subcommand: "upload", mediaType: "png" });
+    assert.ok(!reply.result?.isError, JSON.stringify(reply));
+    return JSON.parse(reply.result.content[0].text);
+  });
   const send = (ticket, body, extra = {}) => fetch(f.origin + TRANSFER_PATH + "/upload", {
     method: "POST", headers: { Authorization: "Bearer " + ticket, "Content-Type": "application/octet-stream", ...extra }, body,
   });
   const ticket = await issue();
   assert.equal(ticket.path, TRANSFER_PATH + "/upload");
+  assert.equal(ticket.url, f.origin + ticket.path);
   assert.equal(ticket.maxBytes, 128);
   assert.ok(ticket.expiresAt > Date.now() && ticket.expiresAt <= Date.now() + 300_000);
   assert.equal((await send(token, png)).status, 401);
@@ -201,8 +223,6 @@ test("one-use workspace tickets accept raw uploads without a paired client", { s
   assert.equal((await fetch(f.origin + TRANSFER_PATH + "/workspaces/second/files?ext=.png", {
     method: "POST", headers: { Authorization: "Bearer " + ticket.token, "Content-Type": "application/octet-stream" }, body: png,
   })).status, 401);
-  await assert.rejects(f.cli("server", "upload-ticket", "--workspace", "missing", "--type", "png"), /workspace_not_enabled/);
-  await assert.rejects(f.cli("server", "upload-ticket", "--workspace", "first", "--type", "wav"), /media_not_allowed/);
 
   const wrongHash = await issue();
   assert.equal((await send(wrongHash.token, png, { "X-Upload-Sha256": "0".repeat(64) })).status, 400);
@@ -223,7 +243,7 @@ test("one-use workspace tickets accept raw uploads without a paired client", { s
   assert.equal(saved.sourceSha256, createHash("sha256").update(png).digest("hex"));
   assert.deepEqual(await readFile(join(f.dir, "first", saved.path)), storedPng);
   assert.equal((await lstat(join(f.dir, "first", saved.path))).mode & 0o777, 0o600);
-  assert.deepEqual(await readdir(join(f.dir, "second", "gateway-uploads")), []);
+  await assert.rejects(lstat(join(f.dir, "second", "gateway-uploads")), { code: "ENOENT" });
 
   const chunked = await issue();
   const response = await new Promise((resolve, reject) => {

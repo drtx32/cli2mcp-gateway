@@ -96,13 +96,6 @@ const root = {
           notes: ["Set CLI2MCP_TRANSFER_SOCKET to the server's local transfer admin socket."],
           example: "--workspace media",
         },
-        "upload-ticket": {
-          description: "Issue a short-lived ticket for one raw HTTPS file upload.",
-          usage: "--workspace NAME --type MEDIA",
-          options: [["--workspace NAME", "Workspace to receive the upload."], ["--type MEDIA", "A workspace-enabled media type: png, wav, or mp4."]],
-          notes: ["Set CLI2MCP_TRANSFER_SOCKET to the local transfer admin socket. The returned token cannot call MCP."],
-          example: "--workspace media --type png",
-        },
         revoke: {
           description: "Revoke a paired client's workspace transfer access.",
           usage: "<client-id>",

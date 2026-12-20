@@ -64,15 +64,19 @@ function error(res, status, code) { res.status(status).json({ error: code }); }
 function token(req) { return /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1]; }
 
 export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames, socketPath, mediaFormats }) {
-  if (!workspaceNames?.trim()) return null;
+  const pairable = new Set((workspaceNames ?? "").split(",").map(x => x.trim()).filter(Boolean));
+  const uploadable = new Set(Object.keys(runtimes).filter(name => runtimes[name]?.allowUpload));
+  const names = new Set([...pairable, ...uploadable]);
+  if (!names.size) return null;
   if (process.getuid?.() === 0) throw new Error("workspace transfer cannot run as root");
   const requested = mediaFormats ? JSON.parse(mediaFormats) : {};
   if (!requested || typeof requested !== "object" || Array.isArray(requested)) throw new Error("invalid transfer media configuration");
-  const names = new Set(workspaceNames.split(",").map(x => x.trim()).filter(Boolean));
   if (Object.keys(requested).some(name => !names.has(name))) throw new Error("media configuration references a workspace not enabled for transfer");
-  if (!isAbsolute(socketPath ?? "")) throw new Error("transfer requires an absolute CLI2MCP_TRANSFER_SOCKET path");
-  const socketDir = await lstat(dirname(socketPath));
-  if (!socketDir.isDirectory() || !privateOwner(socketDir)) throw new Error("transfer socket parent must be private (0700)");
+  if (pairable.size && !isAbsolute(socketPath ?? "")) throw new Error("transfer requires an absolute CLI2MCP_TRANSFER_SOCKET path");
+  if (pairable.size) {
+    const socketDir = await lstat(dirname(socketPath));
+    if (!socketDir.isDirectory() || !privateOwner(socketDir)) throw new Error("transfer socket parent must be private (0700)");
+  }
   const selected = new Map();
   for (const name of names) {
     const runtime = Object.hasOwn(runtimes, name) && runtimes[name];
@@ -108,35 +112,32 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
   const admin = express.Router();
   admin.use(express.json({ limit: "1kb" }));
   admin.post("/pair", (req, res) => {
-    if (!selected.has(req.body?.workspace)) return error(res, 404, "workspace_not_enabled");
+    if (!pairable.has(req.body?.workspace)) return error(res, 404, "workspace_not_enabled");
     try { res.json(pairing.issue(req.body.workspace)); }
     catch { error(res, 429, "pairing_limit"); }
   });
-  admin.post("/upload-ticket", (req, res) => {
-    const { workspace, type } = req.body ?? {};
+  function issueUploadTicket(workspace, type) {
     const inbox = selected.get(workspace);
-    if (!inbox) return error(res, 404, "workspace_not_enabled");
-    if (!inbox.accepted.has(type)) return error(res, 415, "media_not_allowed");
+    if (!uploadable.has(workspace) || !inbox) throw new Error("workspace upload is not enabled");
+    if (!inbox.accepted.has(type)) throw new Error("media type not allowed for workspace");
     const now = Date.now();
     for (const [key, record] of tickets) if (record.expiresAt <= now) tickets.delete(key);
-    if (tickets.size >= TICKET_LIMIT) return error(res, 429, "ticket_limit");
+    if (tickets.size >= TICKET_LIMIT) throw new Error("too many pending upload tickets");
     const secret = "upload_" + randomBytes(32).toString("base64url");
     const expiresAt = now + TICKET_TTL;
     const maxBytes = Math.min(MEDIA_LIMITS[type], inbox.maxFileBytes);
     tickets.set(sha256(secret), { workspace, kind: type, expiresAt, maxBytes });
-    res.set("Cache-Control", "no-store").json({
-      method: "POST", path: TRANSFER_PATH + "/upload", token: secret,
-      workspace, mediaType: type, maxBytes, expiresAt,
-    });
-  });
+    return { method: "POST", path: TRANSFER_PATH + "/upload", token: secret,
+      workspace, mediaType: type, maxBytes, expiresAt };
+  }
   admin.post("/revoke", (req, res) => {
     if (typeof req.body?.clientId !== "string" || !pairing.revoke(req.body.clientId)) return error(res, 404, "client_not_found");
     res.json({ revoked: true });
   });
   const adminApp = express();
   adminApp.use(admin);
-  const adminServer = createServer({ requestTimeout: 10_000 }, adminApp);
-  await new Promise((resolve, reject) => {
+  const adminServer = pairable.size ? createServer({ requestTimeout: 10_000 }, adminApp) : null;
+  if (adminServer) await new Promise((resolve, reject) => {
     adminServer.once("error", reject);
     adminServer.listen(socketPath, resolve);
   });
@@ -310,14 +311,15 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     }
   };
   const timer = setInterval(sweep, 60_000).unref();
-  return async () => {
+  return { issueUploadTicket, close: async () => {
     clearInterval(timer);
-    await new Promise(resolve => adminServer.close(resolve));
-  };
+    tickets.clear();
+    if (adminServer) await new Promise(resolve => adminServer.close(resolve));
+  } };
 }
 
 export function callTransferAdmin(socketPath, route, payload) {
-  if (!isAbsolute(socketPath ?? "")) throw new Error("set CLI2MCP_TRANSFER_SOCKET to the local admin socket path");
+  if (pairable.size && !isAbsolute(socketPath ?? "")) throw new Error("set CLI2MCP_TRANSFER_SOCKET to the local admin socket path");
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(payload);
     const req = request({ socketPath, path: route, method: "POST", headers: {

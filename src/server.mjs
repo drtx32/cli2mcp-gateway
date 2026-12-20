@@ -282,6 +282,7 @@ const perServiceCallers = {};
 /** @type {Record<string, ReturnType<typeof resolveWorkspaceConfig>>} workspace runtime per service, or null if not active */
 const perServiceWorkspace = {};
 const perServiceWorkspaceToolName = {};
+let issueWorkspaceUploadTicket; // HTTP-only; configured before accepting requests.
 const perServiceUpstreamMcpTools = {};
 
 function cliFailure(kind, message, details = {}) {
@@ -523,7 +524,7 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
       ? svc.command.replace(/^.*\//, "").replace(/[^A-Za-z0-9_-]/g, "_")
       : serviceName;
     const workspaceToolName = `${cliNamespace}_workspace`;
-    const workspaceTool = workspaceToolSpec(workspaceToolName, workspaceRuntime.allowExtract);
+    const workspaceTool = workspaceToolSpec(workspaceToolName, workspaceRuntime.allowExtract, wantHttp && workspaceRuntime.allowUpload);
     try {
       appendWorkspaceTool(perServiceTools[serviceName], workspaceTool, {
         toolMode: workspaceRuntime.toolMode,
@@ -585,7 +586,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
     // namespaced workspace tool, return our text instead of forwarding to an
     // underlying CLI command. Workspace operations run in the gateway.
     if (commandPath.length === 1 && commandPath[0] === perServiceWorkspaceToolName[dispatch.serviceName] && perServiceWorkspace[dispatch.serviceName]) {
-      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract) }] };
+      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload) }] };
     }
     if (svc.adapter === "mcp-stdio" || svc.adapter === "mcp-http") {
       const commandPathText = commandPath.length > 0 ? ` ${commandPath.join(" ")}` : "";
@@ -630,7 +631,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       ];
       let text = lines.join("\n");
       const workspaceSection = (commandPath.length === 0 && perServiceWorkspace[dispatch.serviceName])
-        ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract)
+        ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload)
         : "";
       text += workspaceSection;
       if (text.length > serviceMaxBytes) {
@@ -667,7 +668,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       `Raw output from ${target}:`,
     ].join("\n");
     const workspaceSection = (commandPath.length === 0 && perServiceWorkspace[dispatch.serviceName])
-      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract)
+      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload)
       : "";
     return { content: [{ type: "text", text: `${header}\n\n${text}${workspaceSection}` }] };
   }
@@ -798,7 +799,7 @@ function createServer() {
       ...pickUpstreamToolMeta(tool),
     })),
   }));
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     let info = String(request.params?.name || "unknown").slice(0, 256);
     return withToolCallInfoLog(() => info, async () => {
         const { name, arguments: callArgs = {} } = request.params;
@@ -836,6 +837,25 @@ function createServer() {
               `workspace tool dispatched for service "${dispatch.serviceName}" ` +
               `but workspace runtime is not active — server bug.`,
             );
+          }
+          if (callArgs.subcommand === "upload") {
+            if (!runtime.allowUpload || !issueWorkspaceUploadTicket) {
+              return { isError: true, content: [{ type: "text", text: "Workspace upload is not enabled." }] };
+            }
+            if (!extra?.authInfo?.scopes?.includes("tools:write")) {
+              return { isError: true, content: [{ type: "text", text: "Workspace upload requires tools:write." }] };
+            }
+            if (Object.keys(callArgs).some(key => key !== "subcommand" && key !== "mediaType")) {
+              return { isError: true, content: [{ type: "text", text: "Upload only accepts mediaType." }] };
+            }
+            try {
+              const ticket = issueWorkspaceUploadTicket(dispatch.serviceName, callArgs.mediaType);
+              return { content: [{ type: "text", text: JSON.stringify({
+                ...ticket, url: env.PUBLIC_ENDPOINT + ticket.path,
+              }) }] };
+            } catch (err) {
+              return { isError: true, content: [{ type: "text", text: err.message }] };
+            }
           }
           const result = await callWorkspace(runtime, callArgs);
           // `dir` / `list` / `stat` / `extract` return plain objects — wrap them in text
@@ -1085,7 +1105,7 @@ async function runHttp() {
         audience: env.AUTH0_AUDIENCE,
       });
       const scopes = String(payload.scope || "").split(/\s+/).filter(Boolean);
-      return scopes.includes(env.AUTH0_REQ_SCOPE);
+      return scopes.includes(env.AUTH0_REQ_SCOPE) ? scopes : false;
     } catch (error) {
       console.warn(`Auth0 token rejected: ${error.code || error.message}`);
       return false;
@@ -1107,6 +1127,10 @@ async function runHttp() {
       res.status(401).set("WWW-Authenticate", challenge).json({ error: "unauthorized" });
       return false;
     }
+    const scopes = bearerOk ? ["tools:write"] : [
+      ...new Set([...(oauthOk ? String(oauthToken.scope || "").split(/\s+/) : []), ...(auth0Ok || [])]),
+    ];
+    req.auth = { token: "", clientId: "gateway", scopes };
     return true;
   }
 
@@ -1276,14 +1300,16 @@ async function runHttp() {
   }
 
   const workspaceNames = process.env.CLI2MCP_TRANSFER_WORKSPACES;
-  if (workspaceNames?.trim() && [env.MCP_PATH, healthPath].some(
+  if ((workspaceNames?.trim() || Object.values(perServiceWorkspace).some(runtime => runtime?.allowUpload)) && [env.MCP_PATH, healthPath].some(
     path => path === TRANSFER_PATH || path.startsWith(TRANSFER_PATH + "/")
   )) throw new Error("transfer route conflicts with an existing HTTP route");
-  const closeTransfer = await configureWorkspaceTransfer(app, perServiceWorkspace, {
+  const transfer = await configureWorkspaceTransfer(app, perServiceWorkspace, {
     workspaceNames,
     socketPath: process.env.CLI2MCP_TRANSFER_SOCKET,
     mediaFormats: process.env.CLI2MCP_TRANSFER_MEDIA,
   });
+
+  issueWorkspaceUploadTicket = transfer?.issueUploadTicket;
 
   // ----- 5.3 Routes -----
   // /health: minimal info for LB probes. toolNames are *internal* structure
@@ -1408,6 +1434,7 @@ async function runHttp() {
   const transports = new Map();
   app.all(env.MCP_PATH, async (req, res) => {
     if (!(await authorized(req, res))) return;
+    res.set("Cache-Control", "no-store");
     const sessionId = req.headers["mcp-session-id"];
     let transport = sessionId ? transports.get(sessionId) : undefined;
 
@@ -1467,7 +1494,7 @@ async function runHttp() {
     }, 10_000);
     forceExit.unref();
 
-    await Promise.allSettled([...transportClosePromises, closeTransfer?.()]);
+    await Promise.allSettled([...transportClosePromises, transfer?.close()]);
     clearTimeout(forceExit);
     console.log("[shutdown] clean exit");
     process.exit(0);
