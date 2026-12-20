@@ -1,7 +1,7 @@
 # Upload one file without pairing a client
 
 The paired client remains available for repeated transfers and listing its own
-uploads. For one file, configure the Gateway's HTTP service in the box YAML:
+uploads. For one file, configure a CLI-backed service in the box YAML on an HTTP Gateway:
 
 ```yaml
 workspace:
@@ -12,7 +12,7 @@ workspace:
 Use an authenticated MCP connection with write permission. The existing
 `<service>_workspace` tool advertises `upload` on configured services only.
 Call it with `{"subcommand":"upload","mediaType":"png"}`. The tool issues a
-ticket for that service's workspace; it does not transmit the file itself. No
+ticket for that service's workspace; it does not transmit the file itself. Upstream HTTP and stdio MCP forwarding are unchanged. No
 new CLI command, pairing, or server admin socket is needed for this flow.
 
 The response includes `url`, `path`, `token`, `workspace`, `mediaType`,
