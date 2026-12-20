@@ -52,11 +52,13 @@ test('OAuth client store rejects a read-only parent without changing existing da
     chmodSync(directory, 0o755);
     chmodSync(storePath, 0o600);
     chmodSync(directory, 0o555);
-    const source = `import { openOAuthClientStore } from ${JSON.stringify(pathToFileURL(modulePath).href)}; openOAuthClientStore(${JSON.stringify(storePath)});`;
-    const options = typeof process.getuid === 'function' && process.getuid() === 0
-      ? { uid: 65534, gid: 65534 }
-      : {};
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], { encoding: 'utf8', ...options });
+    const setup = process.getuid?.() === 0
+      ? 'process.setgroups([]); process.setgid(65534); process.setuid(65534);'
+      : '';
+    const source = `import { openOAuthClientStore } from ${JSON.stringify(pathToFileURL(modulePath).href)}; ${setup} openOAuthClientStore(${JSON.stringify(storePath)});`;
+    // Start Node before dropping privileges so root-only Node installs are supported.
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], { encoding: 'utf8' });
+    assert.ifError(result.error);
     assert.notEqual(result.status, 0, 'initialization must fail when persistence cannot create and rename');
     assert.match(result.stderr, /cannot create and atomically replace files/);
     assert.equal(readFileSync(storePath, 'utf8'), original);
