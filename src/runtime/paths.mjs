@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
 
 const stateRoot = process.env.CLI2MCP_RUNTIME_HOME
   || (process.platform === "win32"
@@ -11,6 +11,16 @@ export const RUNTIME_ROOT = stateRoot;
 export const INSTANCE_ROOT = join(RUNTIME_ROOT, "instances");
 export const RUNTIME_LOG = join(RUNTIME_ROOT, "runtime.log");
 export const RUNTIME_PID = join(RUNTIME_ROOT, "runtime.pid");
+export const DAEMON_CONTROL_DIR = join(RUNTIME_ROOT, "daemon-control");
+export const DAEMON_SOCKET = join(DAEMON_CONTROL_DIR, "runtime.sock");
+
+export function assertPrivateControlDir(create = false) {
+  if (create) mkdirSync(DAEMON_CONTROL_DIR, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(DAEMON_CONTROL_DIR);
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) {
+    throw new Error("daemon control directory must be private and owned by the current user");
+  }
+}
 export const REGISTRY_FILE = join(RUNTIME_ROOT, "registry.json");
 
 export function instanceDir(id) {

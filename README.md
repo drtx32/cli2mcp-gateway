@@ -499,6 +499,20 @@ read any `CLI2MCP_*` environment variable.
 
 ### Local runtime management
 
+Use `server daemon status`, `start`, `stop`, or `restart` for the local
+Box manager. These do not manage standalone Gateway services. Stopping the
+daemon stops its managed Boxes; a restart does **not** restart those Boxes
+automatically. Use `server box start NAME` when you want an instance back.
+Previously started legacy daemons are visible to `status`, but their
+existing supervisor must stop them before you enable the new manager.
+
+On Linux, `server daemon autostart enable` registers the default non-root Box
+manager with systemd's user manager. Use `autostart status` or `autostart disable`
+to inspect or turn off the registration. Boot without user login requires
+linger configured by the administrator; the CLI does not change it. The
+managed daemon uses a private user Unix socket. The legacy runtime commands
+remain compatible for existing installations.
+
 `serve` remains the foreground entrypoint. For Windows-friendly background
 management, register HTTP boxes with the local runtime daemon:
 
