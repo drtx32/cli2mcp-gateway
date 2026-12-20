@@ -55,9 +55,12 @@ other formats, mismatched extensions, and malformed or incomplete media are
 rejected. The client sends the original byte count, SHA-256 and upload ID.
 The server verifies those before processing, syncs and reads back the private
 staged result, and only then atomically publishes it. On a disconnect, check
-the upload ID in `client workspace ls` before sending it again. A missing
-receipt is not proof the server never received the file. `sourceSha256` describes
-the source; `sha256` describes the stored, sanitized version.
+the upload ID with `client workspace ls <workspace> --upload-id <id>` before
+sending it again; this lookup finds the paired client's unexpired upload even
+when the workspace's `max_list_entries` truncates the ordinary listing. A
+missing receipt is not proof the server never received the file.
+`sourceSha256` describes the source; `sha256` describes the stored, sanitized
+version.
 
 Each upload is written within that workspace's `gateway-uploads` inbox. It
 does not overwrite existing files, fetch a URL, or trigger a downstream tool.
@@ -68,7 +71,7 @@ credentials into those workspaces. Existing MCP execution privileges are
 unchanged; file filtering does not isolate MCP services that share an OS user.
 Each inbox is capped at 128 MiB and 512 files; lower workspace limits and
 existing usage apply. Paths expire within 24 hours (or the shorter configured
-workspace TTL). Cleanup runs while the server is online. Client listing is limited to its own uploads. A current MCP
+workspace TTL). Cleanup runs while the server is online. Client listing is limited to its own uploads and capped by `max_list_entries`; `--upload-id` locates a specific upload without the cap. A current MCP
 user with workspace access still has its existing workspace permissions.
 The client stores one current pairing in a private file under
 `~/.cli2mcp-client` on macOS/Linux; pairing to a different server replaces it.

@@ -132,8 +132,16 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
   }
   router.get("/workspaces/:workspace/files", scoped, async (req, res) => {
     const rows = await inventory(req.inbox, { prune: false });
-    res.json({ files: rows.filter(row => row.name.startsWith(req.transferClient.clientId + "--"))
-      .slice(0, req.inbox.maxListEntries).map(({ name, ...info }) => ({ path: INBOX + "/" + name, ...info })) });
+    const own = rows.filter(row => row.name.startsWith(req.transferClient.clientId + "--"));
+    const present = ({ name, ...info }) => ({ path: INBOX + "/" + name, ...info });
+    const uploadId = req.query.uploadId;
+    if (uploadId !== undefined) {
+      if (typeof uploadId !== "string" || !UPLOAD_ID.test(uploadId)) return error(res, 400, "invalid_upload_id");
+      const row = own.find(row => row.fileId === uploadId);
+      res.json({ files: row ? [present(row)] : [] });
+      return;
+    }
+    res.json({ files: own.slice(0, req.inbox.maxListEntries).map(present) });
   });
   let buffering = 0;
   router.post("/workspaces/:workspace/files", scoped, (req, res, next) => {

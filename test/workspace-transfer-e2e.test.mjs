@@ -22,7 +22,7 @@ async function freePort() {
   await new Promise(done => listener.close(done));
   return port;
 }
-async function fixture(t, enabled) {
+async function fixture(t, enabled, { maxListEntries } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "gw-xfer-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const port = await freePort();
@@ -40,7 +40,7 @@ services:
     adapter: cli
     command: "${command}"
     tool_mode: triple
-    workspace: {path: ./first, max_file_bytes: 128, max_files: 3}
+    workspace: {path: ./first, max_file_bytes: 128, max_files: 3${maxListEntries ? `, max_list_entries: ${maxListEntries}` : ""}}
   second:
     adapter: cli
     command: "${command}"
@@ -147,4 +147,38 @@ test("installed entry: admin pair, client push, existing MCP consumes the normal
   });
   assert.equal(JSON.parse((await f.cli("server", "revoke", clientId)).stdout).revoked, true);
   await assert.rejects(f.cli("client", "list"), /pairing expired or revoked/);
+});
+
+test("upload-ID lookup reconciles uploads beyond max_list_entries", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t, true, { maxListEntries: 1 });
+  const { stdout } = await f.cli("server", "pair", "--workspace", "first");
+  const { code } = JSON.parse(stdout);
+  const entry = join(projectRoot, "bin", "cli2mcp-gateway.cjs");
+  await execa(process.execPath, [entry, "client", "pair", f.origin], { env: f.env, input: code + "\n" });
+  const first = JSON.parse((await f.cli("client", "workspace", "push", "first", f.photo)).stdout);
+  const second = JSON.parse((await f.cli("client", "workspace", "push", "first", f.photo)).stdout);
+  const pushed = [first, second];
+  const listing = JSON.parse((await f.cli("client", "workspace", "ls", "first")).stdout);
+  assert.equal(listing.files.length, 1);
+  const omitted = pushed.find(upload => !listing.files.some(file => file.fileId === upload.fileId));
+  assert.ok(omitted, "expected one upload to be omitted by max_list_entries");
+  for (const upload of pushed) {
+    const found = JSON.parse((await f.cli("client", "workspace", "ls", "first", "--upload-id", upload.fileId)).stdout);
+    assert.equal(found.files.length, 1);
+    assert.deepEqual(found.files[0], {
+      path: upload.path, fileId: upload.fileId, mediaType: upload.mediaType,
+      bytes: upload.bytes, expiresAt: upload.expiresAt,
+    });
+    assert.equal(await readFile(join(f.dir, "first", upload.path)).then(body => createHash("sha256").update(body).digest("hex")), upload.sha256);
+  }
+  const unknown = JSON.parse((await f.cli("client", "workspace", "ls", "first", "--upload-id", randomUUID())).stdout);
+  assert.deepEqual(unknown.files, []);
+  await assert.rejects(f.cli("client", "workspace", "ls", "first", "--upload-id", "not-an-id"), /enter a valid upload ID/);
+  const state = JSON.parse(await readFile(join(f.credentials, "pairing.json"), "utf8"));
+  const filesUrl = f.origin + TRANSFER_PATH + "/workspaces/first/files?uploadId=";
+  const invalid = await fetch(filesUrl + "not-an-id", { headers: { Authorization: "Bearer " + state.token } });
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { error: "invalid_upload_id" });
+  const unauthenticated = await fetch(filesUrl + first.fileId);
+  assert.equal(unauthenticated.status, 401);
 });
