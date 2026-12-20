@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { createOperationQueue } from "../src/runtime/daemon.mjs";
 import { renderDaemonPlist, renderDaemonUnit } from "../src/runtime/daemon-control.mjs";
 const exec = promisify(execFile);
 const bin = fileURLToPath(new URL("../bin/cli2mcp-gateway.cjs", import.meta.url));
@@ -106,4 +107,19 @@ test("managed restart recovers the same user's socket after SIGKILL but preserve
     await ctl("stop").catch(() => {});
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("daemon shutdown waits for admitted operations and rejects new work", async () => {
+  const queue = createOperationQueue();
+  const events = [];
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const first = queue.run(async () => { events.push("first"); await blocked; });
+  const second = queue.run(() => { events.push("second"); });
+  const closed = queue.close().then(() => events.push("snapshot boxes"));
+  await assert.rejects(queue.run(() => events.push("must not run")), /shutting down/);
+  assert.deepEqual(events, ["first"]);
+  release();
+  await Promise.all([first, second, closed]);
+  assert.deepEqual(events, ["first", "second", "snapshot boxes"]);
 });

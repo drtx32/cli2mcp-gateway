@@ -22,18 +22,27 @@ import {
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.CLI2MCP_RUNTIME_PORT || 31990);
 const useUnix = process.env.CLI2MCP_RUNTIME_UNIX === "1";
-let shuttingDown = false;
-let operationTail = Promise.resolve();
+export function createOperationQueue() {
+  let tail = Promise.resolve();
+  let closing = false;
+  return {
+    run(fn) {
+      if (closing) return Promise.reject(new Error("runtime daemon is shutting down"));
+      const result = tail.then(fn);
+      tail = result.catch(() => {});
+      return result;
+    },
+    close() {
+      closing = true;
+      return tail;
+    },
+  };
+}
+const operations = createOperationQueue();
 
 function log(message) {
   ensureRuntimeDirs();
   appendFileSync(RUNTIME_LOG, new Date().toISOString() + " " + message + "\n", "utf8");
-}
-
-function exclusive(fn) {
-  const result = operationTail.then(fn);
-  operationTail = result.catch(() => {});
-  return result;
 }
 
 function configFileIdentity(path) {
@@ -162,7 +171,7 @@ async function handleConnection(socket) {
         socket.write(JSON.stringify({ id: null, error: { message: "Invalid JSON: " + error.message } }) + "\n");
         continue;
       }
-      exclusive(() => invoke(request.method, request.params || {}))
+      operations.run(() => invoke(request.method, request.params || {}))
         .then(result => socket.write(JSON.stringify({ id: request.id ?? null, result }) + "\n"))
         .catch(error => socket.write(JSON.stringify({
           id: request.id ?? null,
@@ -227,22 +236,23 @@ export async function runRuntimeDaemon() {
   let winKey;
   const server = createServer(winManaged ? socket => handleWinConnection(socket, winKey, (method, params) => {
     if (method === "runtime_stop") {
+      operations.close();
       setTimeout(() => { void shutdown("authenticated Windows stop"); }, 50);
       return { stopping: true, pid: process.pid };
     }
-    return exclusive(() => invoke(method, params));
+    return operations.run(() => invoke(method, params));
   }) : handleConnection);
 
   let stopping;
   const shutdown = signal => {
-    stopping ??= drain(signal);
+    stopping ??= drain(signal, operations.close());
     return stopping;
   };
-  const drain = async signal => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const drain = async (signal, queued) => {
     log("runtime daemon received " + signal);
     server.close();
+    // Include every Box created by an already accepted operation.
+    await queued;
     for (const instance of listInstances()) {
       if (instance.pid) {
         try { await stopInstance(instance.id); } catch (error) { log("stop failed: " + error.message); }
