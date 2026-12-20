@@ -200,6 +200,8 @@ function normalizeSchemaHelp(helpText) {
     if (panel === "options" && /^--?[A-Za-z]/.test(body)) {
       const cols = body.split(/\s{2,}/);
       let spec = cols.shift();
+      const inlineAlias = /^(--[A-Za-z][\w-]*)\s+(-[A-Za-z])(?:\s+([A-Z][A-Z0-9_]*|\[[^\]]+\]))?$/.exec(spec);
+      if (inlineAlias) spec = `${inlineAlias[1]}, ${inlineAlias[2]}${inlineAlias[3] ? ` ${inlineAlias[3]}` : ""}`;
       while (cols.length && /^--?[A-Za-z][\w-]*$/.test(cols[0])) spec += ", " + cols.shift();
       if (cols.length > 1 && /^(?:[A-Z][A-Z0-9_]*|\[[^\]]+\])$/.test(cols[0])) spec += " " + cols.shift();
       return "  " + spec + (cols.length ? "  " + cols.join(" ") : "") + (required ? "  [required]" : "");
@@ -285,7 +287,7 @@ export function parseSubcommandSchema(helpText, commandPath = []) {
         }
       }
 
-      const canonical = aliases.find((alias) => alias.includes("-"))
+      const canonical = aliases.find((alias) => alias.length > 1)
         || aliases[aliases.length - 1]
         || null;
       if (!canonical) continue;
