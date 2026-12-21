@@ -106,12 +106,10 @@ test("resolveWorkspaceConfig: triple + workspace.path → active runtime", () =>
   assert.equal(result.toolMode, "triple");
 });
 
-test("resolveWorkspaceConfig: triple + no workspace → throws clear actionable error", () => {
+test("resolveWorkspaceConfig: Triple requires explicit workspace opt-in", () => {
   const boxDir = mkRoot();
-  assert.throws(
-    () => resolveWorkspaceConfig(undefined, boxDir, { tool_mode: "triple" }),
-    /triple mode requires workspace\.path/,
-  );
+  assert.equal(resolveWorkspaceConfig(undefined, boxDir, { tool_mode: "triple" }), null);
+  assert.equal(resolveWorkspaceConfig({ path: "  " }, boxDir, { tool_mode: "triple" }), null);
 });
 
 test("resolveWorkspaceConfig: legacy dual_tool_mode=true still works", () => {

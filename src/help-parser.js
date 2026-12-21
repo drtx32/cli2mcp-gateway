@@ -459,13 +459,6 @@ export async function discoverTools(baseCmd, subcommands = null, options = {}) {
       env: options.env,
     },
   );
-  const topHelp = await capture([]);
-  const roots = dualToolMode
-    ? []
-    : (subcommands && subcommands.length > 0
-        ? subcommands
-        : parseSubcommandNames(topHelp));
-
   const out = [];
 
   // Synthetic "help" meta-tool — ALWAYS listed first so the agent sees it before
@@ -530,6 +523,11 @@ export async function discoverTools(baseCmd, subcommands = null, options = {}) {
     });
     return out;
   }
+
+  // Only Normal discovers native help at boot. Dual/Triple build their
+  // synthetic catalog without starting the CLI; user-facing help is on demand.
+  const topHelp = await capture([]);
+  const roots = subcommands?.length ? subcommands : parseSubcommandNames(topHelp);
 
   async function walk(commandPath) {
     const helpText = await capture(commandPath);

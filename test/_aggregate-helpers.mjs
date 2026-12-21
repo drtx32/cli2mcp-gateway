@@ -144,7 +144,7 @@ export async function withSession(port, { token, path = "/mcp" }, fn) {
  * @param {number} [opts.status]    override the initialize status (e.g. 401)
  * @param {number[]} [opts.failCalls] call indices that should hang instead of answering
  */
-export async function startHttpUpstream({ tools, label, status, onCall } = {}) {
+export async function startHttpUpstream({ tools, label, status, onCall, onList } = {}) {
   const callLog = [];
   const server = createServer(async (req, res) => {
     if (req.method === "GET" || req.method === "DELETE") return void res.writeHead(405).end();
@@ -187,7 +187,7 @@ export async function startHttpUpstream({ tools, label, status, onCall } = {}) {
     const reply = (body) => res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...body }));
 
     if (msg.method === "tools/list") {
-      return void reply({ result: { tools } });
+      return void reply({ result: onList ? onList(msg.params?.cursor) : { tools } });
     }
 
     if (msg.method === "tools/call") {

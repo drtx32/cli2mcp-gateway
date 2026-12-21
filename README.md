@@ -321,18 +321,30 @@ local to its own upstream: the other services keep answering.
 
 ### Tool exposure mode (`tool_mode`)
 
-Each `cli` / `auto` / `mcp-stdio` / `mcp-http` service can declare how the
-gateway exposes it. Pick one:
+Wrapped CLIs (`cli`, or `auto` when it selects a CLI) use these modes:
 
-| `tool_mode`  | Tools exposed                                                                                  | `workspace.path` |
-|--------------|----------------------------------------------------------------------------------------------|------------------|
-| `normal`     | All recursively-discovered leaf tools + synthetic `help`. Optionally adds `<cli>_workspace` if `workspace.path` is set. | optional        |
-| `dual`       | Only `<cli>_help` and `<cli>_run`. `workspace.path` is **ignored** even if configured.       | ignored          |
-| `triple`     | Exactly `<cli>_help`, `<cli>_run`, and `<cli>_workspace`. `workspace.path` is **required** — boot fails with a clear error otherwise. | required        |
+| `tool_mode` | Tools exposed | `workspace.path` |
+| --- | --- | --- |
+| `normal` | Discovered leaf tools and synthetic help. This is the compatibility mode for small CLIs. | Optional; keeps the existing Workspace behavior. |
+| `dual` | `<cli>_help` and `<cli>_run`. | Ignored; no Workspace. |
+| `triple` | `<cli>_help` and `<cli>_run`, plus `<cli>_workspace` only when a path is configured. | Optional; no path means no Workspace. |
 
-Legacy `dual_tool_mode: true` still works and is equivalent to
-`tool_mode: dual`. When both flags are present, the explicit `tool_mode`
-wins.
+For wrapped CLIs, legacy `dual_tool_mode: true` means `tool_mode: dual`.
+An explicit mode wins over the legacy flag. Existing Normal configurations
+continue to work; use Dual or Triple for CLIs with deep command trees.
+For shared HTTP deployments, [operation policies](docs/operation-policies.md)
+restrict each bearer to explicit CLI operations, typed options, and Workspace
+actions. The same operation list applies in all three CLI modes.
+
+An `mcp-stdio` or `mcp-http` service maps its upstream tools directly with
+their own schemas and names, subject to the usual Gateway namespace rules.
+It does not synthesize CLI `help` or `run` tools. Discovery follows all
+upstream catalog pages. Legacy `tool_mode: dual` or `triple` values on these
+adapters log a startup warning and use direct mapping; migrate clients to the
+individual upstream tool names before upgrading a configured relay. Any
+previously explicit local Workspace for a Normal or Triple relay remains
+readable, but MCP relays do not open Gateway upload tickets. A legacy Dual
+relay's ignored Workspace configuration remains inactive.
 
 The names in the table are per-service tool names. With the default multi-service
 aggregation, the public name also includes the service name and `__` separator;
@@ -408,8 +420,8 @@ CLI repository rather than forwarding Gateway parameters as CLI flags.
 
 ### Managed workspace
 
-When `workspace.path` is configured and `tool_mode` is not `dual`, the
-gateway exposes a synthetic `<cli>_workspace` tool that gives the agent
+For a wrapped CLI in Triple (or legacy-compatible Normal), an explicitly
+configured `workspace.path` exposes `<cli>_workspace`, which gives the agent
 read-only access to a single canonical absolute directory. Subcommands:
 
 - `<cli>_workspace(subcommand="dir")` — returns the canonical absolute path so
@@ -424,7 +436,10 @@ read-only access to a single canonical absolute directory. Subcommands:
   binary or oversized.
 
 The workspace is read-only by default. It never exposes general write, delete,
-move, copy, command execution, or URL downloads.
+move, copy, command execution, or URL downloads. Read-only Workspace calls do
+not perform housekeeping. The Gateway runs expiry and quota maintenance
+every 60 seconds, independently of tool calls. Upload and extraction check available
+capacity before admitting new files; they do not evict unrelated files.
 
 On Linux, set `workspace.allow_extract: true` to expose the optional
 `extract` operation. The gateway process needs Python 3.11+ and libarchive
@@ -443,7 +458,7 @@ operation; the destination parent must already exist. Extraction rejects
 links, path conflicts, and hidden entries when hidden files are disabled.
 It uses workspace quotas and publishes a new directory atomically without
 overwriting existing files. Outputs use the time of extraction for TTL;
-the next workspace operation cleans expired files and empty managed
+the Gateway background maintenance prunes expired files and empty managed
 directories. The source archive retains its own TTL. Extraction does not
 extend the file types supported by `read`.
 `..`, absolute paths outside the configured root, symlinks that resolve

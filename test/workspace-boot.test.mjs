@@ -124,7 +124,7 @@ auth: {mode: none}
   } finally { cleanup(dir); }
 });
 
-test("boot pipeline: triple + no workspace → resolver throws (boot fails)", () => {
+test("boot pipeline: triple + no workspace → no workspace tool", () => {
   const dir = mkBoxDir();
   try {
     const p = resolve(dir, "box.yaml");
@@ -139,13 +139,9 @@ transport: {type: stdio}
 auth: {mode: none}
 `);
     const { config } = loadBoxConfig(p);
-    assert.throws(
-      () => resolveWorkspaceConfig(
-        config.services.s.workspace,
-        resolve(p, ".."),
-        config.services.s,
-      ),
-      /triple mode requires workspace\.path/,
+    assert.equal(
+      resolveWorkspaceConfig(config.services.s.workspace, resolve(p, ".."), config.services.s),
+      null,
     );
   } finally { cleanup(dir); }
 });

@@ -135,7 +135,7 @@ auth: {mode: none}
   } finally { cleanup(dir); }
 });
 
-test("box.yaml: triple mode without workspace → schema-validated but resolver throws", () => {
+test("box.yaml: triple mode without workspace → schema-validated and no workspace mounted", () => {
   const dir = mkBoxDir();
   try {
     const p = writeYaml(dir, "box.yaml", `
@@ -149,16 +149,10 @@ transport: {type: stdio}
 auth: {mode: none}
 `);
     const { config } = loadBoxConfig(p);
-    // The YAML passes schema validation — the failure is at boot when the
-    // server tries to resolve the workspace runtime.
     assert.equal(config.services.s.tool_mode, "triple");
-    assert.throws(
-      () => resolveWorkspaceConfig(
-        config.services.s.workspace,
-        dirname(p),
-        config.services.s,
-      ),
-      /triple mode requires workspace\.path/,
+    assert.equal(
+      resolveWorkspaceConfig(config.services.s.workspace, dirname(p), config.services.s),
+      null,
     );
   } finally { cleanup(dir); }
 });

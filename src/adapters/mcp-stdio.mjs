@@ -1,7 +1,7 @@
 // adapters/mcp-stdio.mjs — Adapter that wraps an upstream stdio MCP server.
 //
 // The adapter owns a long-lived McpClient (1 per upstream). At boot we
-// call `client.listTools()` once and cache the resulting ToolSpec[] for
+// fetch all `tools/list` pages and cache the resulting ToolSpec[] for
 // the tool aggregator. At call time we round-trip `client.callTool()`
 // to the upstream.
 //
@@ -14,6 +14,7 @@ import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildServiceEnv } from "../service-env.mjs";
 import { pickUpstreamToolMeta } from "../tool-aggregator.mjs";
+import { discoverMcpCatalog } from "./mcp-catalog.mjs";
 
 /**
  * Discover the tool list of an upstream stdio MCP server.
@@ -26,8 +27,7 @@ import { pickUpstreamToolMeta } from "../tool-aggregator.mjs";
  * @param {string[]} [cfg.args]     — upstream CLI args
  * @param {object} [cfg.env]        — env overrides (merged on top of process.env)
  * @param {string} [cfg.cwd]        — upstream working directory
- * @param {number} [cfg.timeoutMs]  — listTools timeout (default 10s)
- * @returns {Promise<{ tools: ToolSpec[], client: McpClient, close: () => Promise<void> }>}
+ * @returns {Promise<{ tools: ToolSpec[], client: McpClient, callTool: Function, close: () => Promise<void> }>}
  */
 export async function discoverStdioMcp(cfg) {
   const transport = new StdioClientTransport({
@@ -41,8 +41,15 @@ export async function discoverStdioMcp(cfg) {
     { name: `cli2mcp-gateway-bridge/${cfg.name}`, version: "1.0.0" },
     { capabilities: {} },
   );
-  await client.connect(transport);
-  const { tools } = await client.listTools();
+  let catalog;
+  try {
+    await client.connect(transport);
+    catalog = await discoverMcpCatalog(client, cfg.name);
+  } catch (error) {
+    await client.close().catch(() => {});
+    throw error;
+  }
+  const { tools, callTool } = catalog;
 
   return {
     // Keep the descriptive metadata the upstream advertised, not just the
@@ -54,6 +61,7 @@ export async function discoverStdioMcp(cfg) {
       ...pickUpstreamToolMeta(t),
     })),
     client,
+    callTool,
     close: () => client.close(),
   };
 }

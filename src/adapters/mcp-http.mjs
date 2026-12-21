@@ -3,6 +3,7 @@
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { pickUpstreamToolMeta } from "../tool-aggregator.mjs";
+import { discoverMcpCatalog } from "./mcp-catalog.mjs";
 
 /**
  * Connect to an upstream MCP HTTP endpoint, cache its tools, and expose a
@@ -28,8 +29,15 @@ export async function discoverHttpMcp(cfg) {
     { name: `cli2mcp-gateway-http-bridge/${cfg.name}`, version: "1.0.0" },
     { capabilities: {} },
   );
-  await client.connect(transport);
-  const { tools } = await client.listTools();
+  let catalog;
+  try {
+    await client.connect(transport);
+    catalog = await discoverMcpCatalog(client, cfg.name);
+  } catch (error) {
+    await client.close().catch(() => {});
+    throw error;
+  }
+  const { tools, callTool } = catalog;
 
   return {
     // Keep the descriptive metadata the upstream advertised, not just the
@@ -44,6 +52,7 @@ export async function discoverHttpMcp(cfg) {
       ...pickUpstreamToolMeta(t),
     })),
     client,
+    callTool,
     close: () => client.close(),
   };
 }

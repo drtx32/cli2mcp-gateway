@@ -14,6 +14,7 @@ import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve, dirname, isAbsolute } from "node:path";
 import { z } from "zod";
 import YAML from "yaml";
+import { resolveToolMode } from "./workspace.mjs";
 
 const ENV_VAR_RE = /\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}/g;
 
@@ -129,8 +130,8 @@ const ServiceBase = z.object({
   //   dual   — only `<cli>_help` and `<cli>_run` are exposed. Workspace is
   //            ignored even if configured (preserves legacy dual_tool_mode
   //            backwards compatibility).
-  //   triple — exactly `<cli>_help`, `<cli>_run`, and `<cli>_workspace` are exposed.
-  //            workspace.path is REQUIRED.
+  //   triple — `<cli>_help` and `<cli>_run`; `<cli>_workspace` only with a path.
+  // Native MCP adapters always map upstream tools directly.
   // Explicit tool_mode wins over the legacy `dual_tool_mode` flag when both
   // are set on the same service.
   tool_mode: z.enum(["normal", "dual", "triple"]).optional(),
@@ -257,6 +258,7 @@ const BoxSchema = z.object({
   auth: z.object({
     mode: z.enum(["bearer", "oauth", "auth0", "none"]).default("bearer"),
     token: z.string().optional(),                  // inline (dev)
+    operation_policies_file: z.string().trim().min(1).optional(),
     env_file: z.union([EnvFileEntry, z.array(EnvFileEntry)]).optional(),
     env_var: z.string().optional().default("MCP_TOKEN"),
   }).optional().default({}),
@@ -410,6 +412,12 @@ export function loadBoxConfig(configPath, opts = {}) {
     }
   }
 
+  // Private/draft bearer policy formats are not interchangeable with
+  // operation policies. Never silently discard a configured authorization file.
+  if (expanded.auth && Object.hasOwn(expanded.auth, "bearer_policies_file")) {
+    throw new Error("box-config: legacy bearer_policies_file requires explicit migration to operation_policies_file");
+  }
+
   // 4. Validate via zod.
   const result = BoxSchema.safeParse(expanded);
   if (!result.success) {
@@ -444,10 +452,11 @@ export function configSummary(box, { showServiceTargets = true } = {}) {
     if (showServiceTargets && svc.adapter === "cli") detail += ` (${svc.command})`;
     if (showServiceTargets && svc.adapter === "mcp-http") detail += ` (${svc.url})`;
     if (showServiceTargets && svc.adapter === "openapi") detail += ` (${svc.base_url})`;
-    const mode = svc.tool_mode
-      ?? (svc.dual_tool_mode === true ? "dual" : "normal");
-    detail += ` [tool_mode=${mode}]`;
-    if (svc.workspace && (svc.tool_mode !== "dual")) {
+    const mode = resolveToolMode(svc);
+    const nativeMcp = svc.adapter === "mcp-http" || svc.adapter === "mcp-stdio";
+    detail += ` [tool_mode=${nativeMcp ? "direct" : mode}]`;
+    if (nativeMcp && mode !== "normal") detail += ` [legacy_tool_mode=${mode}]`;
+    if (svc.workspace?.path?.trim() && mode !== "dual") {
       detail += ` [workspace=${svc.workspace.path}]`;
     }
     lines.push(`  - ${name}: ${detail}`);
