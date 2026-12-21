@@ -332,6 +332,9 @@ Wrapped CLIs (`cli`, or `auto` when it selects a CLI) use these modes:
 For wrapped CLIs, legacy `dual_tool_mode: true` means `tool_mode: dual`.
 An explicit mode wins over the legacy flag. Existing Normal configurations
 continue to work; use Dual or Triple for CLIs with deep command trees.
+For shared HTTP deployments, [operation policies](docs/operation-policies.md)
+restrict each bearer to explicit CLI operations, typed options, and Workspace
+actions. The same operation list applies in all three CLI modes.
 
 An `mcp-stdio` or `mcp-http` service maps its upstream tools directly with
 their own schemas and names, subject to the usual Gateway namespace rules.
@@ -435,7 +438,7 @@ read-only access to a single canonical absolute directory. Subcommands:
 The workspace is read-only by default. It never exposes general write, delete,
 move, copy, command execution, or URL downloads. Read-only Workspace calls do
 not perform housekeeping. The Gateway runs expiry and quota maintenance
-periodically, independently of tool calls. Upload and extraction check available
+every 60 seconds, independently of tool calls. Upload and extraction check available
 capacity before admitting new files; they do not evict unrelated files.
 
 On Linux, set `workspace.allow_extract: true` to expose the optional
