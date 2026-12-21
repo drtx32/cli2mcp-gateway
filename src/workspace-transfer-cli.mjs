@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { MEDIA_LIMITS } from "./workspace-media.mjs";
+import { UPLOAD_NAME_HEADER, validateUploadName } from "./workspace-upload-name.mjs";
 import { callTransferAdmin, TRANSFER_PATH } from "./workspace-transfer.mjs";
 
 const HELP = `Usage:
@@ -31,6 +32,7 @@ const messages = {
   invalid_code: "invalid or expired pairing code; ask the gateway operator for a fresh code",
   pairing_required: "pairing expired or revoked; run client pair again",
   workspace_not_authorized: "this client is not paired to that workspace",
+  invalid_upload_filename: "upload filename is not a valid display name for this media type",
   invalid_upload_id: "enter a valid upload ID",
   media_not_allowed: "file type is not allowed for this workspace",
   invalid_wav: "export as an uncompressed PCM WAV (mono/stereo, up to 120 seconds)",
@@ -206,11 +208,13 @@ export async function runTransferCli(command, args) {
       const body = await readUpload(c, Math.min(MEDIA_LIMITS[kind], limits[kind]));
       const id = randomUUID();
       const digest = createHash("sha256").update(body).digest("hex");
+      const name = basename(c);
+      const filename = validateUploadName(name, kind) ? { [UPLOAD_NAME_HEADER]: encodeURIComponent(name) } : {};
       let result;
       try {
         result = await call(url, route + "?ext=." + kind, {
           token, method: "POST", contentType: "application/octet-stream", body,
-          manifest: { "X-Upload-Id": id, "X-Upload-Bytes": String(body.length), "X-Upload-Sha256": digest },
+          manifest: { "X-Upload-Id": id, "X-Upload-Bytes": String(body.length), "X-Upload-Sha256": digest, ...filename },
         });
       } catch (err) {
         throw new Error(err.message + " (upload ID: " + id + ")");
