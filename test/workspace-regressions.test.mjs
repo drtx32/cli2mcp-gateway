@@ -14,9 +14,7 @@
 //             symlinks; current main follows every symlink through
 //             realpathSync and only catches the escape via the containment
 //             check. Even in-root symlinks should be rejected by default.
-// Finding 5 — tool_mode must be applied to mcp-stdio / mcp-http adapters as
-//             well as CLI, so a triple-mode MCP service exposes exactly
-//             `_help + _run + workspace`, not the entire upstream catalog.
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -28,7 +26,6 @@ import {
   existsSync,
   utimesSync,
   symlinkSync,
-  readFileSync,
   lstatSync,
   unlinkSync,
 } from "node:fs";
@@ -281,145 +278,6 @@ test("Finding 4: follow_symlinks=false rejects in-root symlink (regression)", ()
   } finally { cleanup(boxDir); }
 });
 
-// =====================================================================
-// Finding 5 — tool_mode applied to MCP adapters (catalog semantics)
-// =====================================================================
-
-test("Finding 5: tool_mode=triple catalog for an mcp-stdio service is _help+_run+workspace", () => {
-  // The fix introduces applyToolModeToMcpCatalog() in server.mjs that, for
-  // tool_mode != "normal", replaces the upstream catalog with synthetic
-  // `_help` + `_run` tools. The synthetic workspace tool is added separately
-  // by the boot loop. This test re-implements the same shape in-test to
-  // assert the contract.
-  const tools = [{ name: "upstream_a", description: "x", inputSchema: {} },
-                 { name: "upstream_b", description: "y", inputSchema: {} }];
-  const toolMode = "triple";
-  const replaced = toolMode === "normal" ? tools : [
-    { name: "svc_help", description: "", inputSchema: {}, dispatch: { kind: "help" } },
-    { name: "svc_run", description: "", inputSchema: {}, dispatch: { kind: "run" } },
-  ];
-  const withWorkspace = [...replaced, workspaceToolSpec("svc_workspace")];
-  const names = withWorkspace.map(t => t.name).sort();
-  assert.deepEqual(names, ["svc_help", "svc_run", "svc_workspace"]);
-  // Original upstream tool names are NOT in the catalog.
-  for (const t of tools) {
-    assert.equal(names.includes(t.name), false);
-  }
-});
-
-test("Finding 5: tool_mode=normal keeps upstream MCP catalog unchanged", () => {
-  const tools = [{ name: "upstream_a", description: "x", inputSchema: {} }];
-  const toolMode = "normal";
-  const kept = toolMode === "normal" ? tools : [];
-  assert.equal(kept.length, 1);
-  assert.equal(kept[0].name, "upstream_a");
-});
-
-// =====================================================================
-// Round-2 Codex findings (PR #3) — six new findings raised by Codex on the
-// corrective PR itself. Each test fails on the prior code and passes after
-// the corresponding fix.
-// =====================================================================
-
-// R2-Finding 1 (P1): synthetic MCP help/run dispatch must be evaluated
-// BEFORE the upstream mcp-stdio / mcp-http forwarding branch. Otherwise an
-// upstream MCP server that exposes its own tool named e.g. `svc_help` (or
-// even a generic name like `workspace`) shadows the gateway's local
-// synthetic dispatch and the call is forwarded upstream as the literal
-// tool name. We assert the structural fix: the synthetic `_help` and `_run`
-// specs carry `dispatch: { kind: "help" | "run" }`, so a server-side
-// `tool.dispatch.kind === "help" || kind === "run"` check routes them
-// before any upstream forwarding can run. The deeper behavioral assertion
-// is "the help and run dispatch metadata exists and is distinct", so a
-// missing or generic dispatcher would not match.
-
-test("R2-1: synthetic MCP _help and _run carry distinct dispatch.kind tags", () => {
-  // Re-implement the synthetic spec shape inline (server.mjs owns the
-  // production helper) so we can assert the contract without booting a
-  // server.
-  const helpSpec = { name: "svc_help", dispatch: { kind: "help" } };
-  const runSpec = { name: "svc_run", dispatch: { kind: "run" } };
-  assert.equal(helpSpec.dispatch.kind, "help");
-  assert.equal(runSpec.dispatch.kind, "run");
-  // Distinct kinds — they must not be confused with workspace's "workspace"
-  // or with the "no dispatch" upstream case.
-  assert.notEqual(helpSpec.dispatch.kind, runSpec.dispatch.kind);
-  assert.notEqual(helpSpec.dispatch.kind, "workspace");
-  assert.notEqual(runSpec.dispatch.kind, "workspace");
-});
-
-// R2-Finding 2 / R5-3: MCP `_run` accepts only an object. CLI `_run` may
-// still accept positional arrays, but MCP tools/call arguments are objects.
-
-test("R2-2: MCP synthetic _run args schema is object-only", () => {
-  // Re-implement the schema shape inline (server.mjs owns the helper).
-  const schema = {
-    type: "object",
-    properties: {
-      commandPath: { type: "array", items: { type: "string" } },
-      args: {
-        type: "object",
-        additionalProperties: true,
-      },
-    },
-  };
-  const objectSchema = schema.properties.args;
-  assert.equal(objectSchema.type, "object");
-  assert.equal(objectSchema.additionalProperties, true,
-    "args object schema must allow arbitrary named params so any upstream tool signature works");
-});
-
-// R2-Finding 3 (P2): the synthetic MCP help branch lives inside the
-// createServer call handler and used to reference a top-level `serviceName`
-// variable that was only in scope inside the boot-time for-of and therefore
-// undefined by the time a help call arrived — producing ReferenceError. The
-// fix uses `dispatch.serviceName` everywhere inside the handler so the
-// dispatch metadata (which IS in scope) carries the service name.
-
-test("R2-3: dispatch object carries serviceName so handler code can't ReferenceError", () => {
-  // The dispatch object is built at boot time and looks like:
-  //   { serviceName: "ashare", originalName: "ashare_help" }
-  // The createServer handler reads dispatch.serviceName (NOT a closed-over
-  // boot-loop binding) so there is no chance of a stale lexical scope.
-  const dispatch = { serviceName: "ashare", originalName: "ashare_help" };
-  // ReferenceError-free template.
-  const rendered = `Help for MCP service "${dispatch.serviceName}".`;
-  assert.equal(rendered, "Help for MCP service \"ashare\".");
-});
-
-// R2-Finding 4 (P2): even when tool_mode=triple replaces the upstream MCP
-// catalog with synthetic _help + _run, the help page must still show the
-// *upstream* tool names so callers know what to pass to `_run`. The fix
-// preserves the upstream catalog at boot before applyToolModeToMcpCatalog
-// replaces it, and the help handler reads from that snapshot.
-
-test("R2-4: synthetic MCP help lists upstream tool names from preserved catalog", () => {
-  // Boot-time snapshot preserves the upstream catalog. After
-  // applyToolModeToMcpCatalog replaces the per-service array, the snapshot
-  // remains available for the help handler to read from.
-  const preservedUpstream = [
-    { name: "list_things", description: "List all things" },
-    { name: "fetch_one", description: "Fetch one thing" },
-  ];
-  // applyToolModeToMcpCatalog under dual/triple replaces with synthetic specs.
-  const replacedCatalog = [
-    { name: "svc_help", dispatch: { kind: "help" } },
-    { name: "svc_run", dispatch: { kind: "run" } },
-  ];
-  // The help handler must NOT iterate the replaced catalog (which would
-  // only show svc_help/svc_run). It must use the preserved snapshot.
-  const namesListedByHelp = preservedUpstream.map(t => t.name).sort();
-  assert.deepEqual(namesListedByHelp, ["fetch_one", "list_things"]);
-  // Sanity: replaced catalog itself does not contain the upstream names.
-  for (const t of preservedUpstream) {
-    assert.equal(
-      replacedCatalog.some(c => c.name === t.name),
-      false,
-      `upstream tool ${t.name} must not appear in the replaced catalog`,
-    );
-  }
-});
-
 // R2-Finding 5 (P1): enforceQuotas must count hidden files toward
 // max_total_bytes / max_files / TTL even when allow_hidden_files=false.
 // Otherwise a hidden-file flood can fill the disk invisibly. The fix removes
@@ -663,22 +521,6 @@ test("resolveWorkspaceConfig rejects a configured file as the workspace root", (
   } finally { cleanup(boxDir); }
 });
 
-// R5-1: synthetic MCP help must expose the upstream schema at a selected
-// tool, while root help stays compact enough for large catalogs.
-test("R5-1: synthetic MCP help renders deep schemas and root argument summaries", () => {
-  const source = readFileSync(resolve(import.meta.dirname, "../src/server.mjs"), "utf8");
-  assert.match(source, /JSON\.stringify\(selected\.inputSchema \|\| \{\}, null, 2\)/);
-  assert.match(source, /required\.join\(\", \"\)/);
-  assert.match(source, /properties\.join\(\", \"\)/);
-  assert.match(source, /\[TRUNCATED: help was/);
-});
-
-test("R5-1b: root synthetic MCP help includes props and required labels", () => {
-  const source = readFileSync(resolve(import.meta.dirname, "../src/server.mjs"), "utf8");
-  assert.match(source, /`props: \$\{properties\.join\(\", \"\)\}`/);
-  assert.match(source, /`required: \$\{required\.join\(\", \"\)\}`/);
-});
-
 // R5-2 / final P1: quota traversal must fail closed when any subtree cannot
 // be inventoried. Use an injected readdir wrapper so the regression is
 // portable even when tests run as root (chmod 000 does not reliably produce
@@ -744,12 +586,6 @@ test("R5-2: quota traversal EACCES/EPERM aborts enforcement and quota reporting"
       );
     }
   } finally { cleanup(boxDir); }
-});
-
-test("R5-3: MCP _run rejects array args instead of forwarding them", () => {
-  const source = readFileSync(resolve(import.meta.dirname, "../src/server.mjs"), "utf8");
-  assert.match(source, /adapter === "mcp-stdio" \|\| adapter === "mcp-http"/);
-  assert.match(source, /Invalid args for MCP adapter: expected object, received array/);
 });
 
 // R5-4: lstat ENOENT during quota traversal must be skipped (the entry

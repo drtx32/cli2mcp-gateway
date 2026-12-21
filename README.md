@@ -333,13 +333,15 @@ For wrapped CLIs, legacy `dual_tool_mode: true` means `tool_mode: dual`.
 An explicit mode wins over the legacy flag. Existing Normal configurations
 continue to work; use Dual or Triple for CLIs with deep command trees.
 
-For `mcp-http` and `mcp-stdio`, the gateway maps upstream MCP tools directly.
-It does not synthesize CLI-style `help` or `run` for native MCP inbounds.
-Legacy MCP configs that requested Dual/Triple require a client tool-list refresh:
-clients using those synthetic tool names must switch to the mapped upstream names.
-Previously enabled Gateway-local read-only workspaces keep their explicit YAML
-paths for compatibility; no local workspace is attached merely because the
-upstream uses MCP, and MCP inbounds do not support the Gateway's upload tickets.
+An `mcp-stdio` or `mcp-http` service maps its upstream tools directly with
+their own schemas and names, subject to the usual Gateway namespace rules.
+It does not synthesize CLI `help` or `run` tools. Discovery follows all
+upstream catalog pages. Legacy `tool_mode: dual` or `triple` values on these
+adapters log a startup warning and use direct mapping; migrate clients to the
+individual upstream tool names before upgrading a configured relay. Any
+previously explicit local Workspace for a Normal or Triple relay remains
+readable, but MCP relays do not open Gateway upload tickets. A legacy Dual
+relay's ignored Workspace configuration remains inactive.
 
 The names in the table are per-service tool names. With the default multi-service
 aggregation, the public name also includes the service name and `__` separator;

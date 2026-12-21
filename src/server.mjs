@@ -33,6 +33,7 @@ import { adaptCliResponse } from "./response-adapter.mjs";
 import { discoverTools, buildArgv, captureHelp, parseSubcommandNames } from "./help-parser.js";
 import { loadBoxConfig, legacyEnvConfig } from "./box-config.mjs";
 import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
+import { forwardMcpResult } from "./adapters/mcp-catalog.mjs";
 import { aggregateTools, buildDispatchTable, pickUpstreamToolMeta, resolveToolCall } from "./tool-aggregator.mjs";
 import { discoverStdioMcp, isStdioMcp } from "./adapters/mcp-stdio.mjs";
 import { discoverHttpMcp } from "./adapters/mcp-http.mjs";
@@ -284,7 +285,6 @@ const perServiceCallers = {};
 const perServiceWorkspace = {};
 const perServiceWorkspaceToolName = {};
 let issueWorkspaceUploadTicket; // HTTP-only; configured before accepting requests.
-const perServiceUpstreamMcpTools = {};
 
 function cliFailure(kind, message, details = {}) {
   return {
@@ -317,99 +317,6 @@ function jsonOutputRequested(args) {
 }
 
 const boxConfigDir = box.path ? dirname(resolve(box.path)) : process.cwd();
-
-/**
- * Build the synthetic `<svc>_help` and `<svc>_run` tool specs. Shape mirrors
- * what help-parser.js emits for `dualToolMode=true`, so server.mjs's call
- * dispatcher can route either path with the same code path.
- *
- * Used when an adapter doesn't natively produce help/run tools but the
- * service is in dual or triple mode. Today that's mcp-stdio and mcp-http.
- */
-function syntheticHelpRunSpecs(serviceName, adapter = "cli") {
-  const runArgsSchema = adapter === "mcp-stdio" || adapter === "mcp-http"
-    ? {
-        type: "object",
-        additionalProperties: true,
-        description: "Named arguments forwarded to the upstream MCP tool.",
-      }
-    : {
-        oneOf: [
-          { type: "object", additionalProperties: true },
-          { type: "array", items: { type: "string" } },
-        ],
-        description: "Named arguments or positional strings forwarded to the CLI.",
-      };
-  const responseModeProperty = adapter === "cli"
-    ? {
-        responseMode: {
-          type: "string",
-          enum: ["auto", "text", "structured", "mcp"],
-          description: "Choose by expected stdout: Prefer structured for commands expected to return JSON (e.g. --output json, --format json, or --with-content when JSON is expected), especially when complete structured fields are needed. Prefer text for plain-text output. Use mcp for commands known to emit native MCP envelopes. Use auto for service-configured automatic selection or legacy compatibility; with auto_json disabled, explicitly select structured for JSON when structured fields are needed. Native envelopes take precedence in every mode. responseMode is Gateway-only, not CLI args; it is not passed to the CLI. auto_json: true adds structuredContent {data: parsedValue} for valid JSON; structured requires valid JSON and retains the exact text block. Native envelopes preserve typed content blocks. This command executes once; do not automatically retry an uncertain write. _run output is not truncated by max_output_bytes.",
-        },
-      }
-    : {};
-  return [
-    {
-      name: `${serviceName}_help`,
-      description:
-        `Gateway meta-tool: inspect the wrapped MCP service "${serviceName}". ` +
-        `Call with commandPath=["${serviceName}_workspace"] to see gateway-managed workspace help, ` +
-        `or pass any sub-path to forward a help-style probe to the underlying service.`,
-      inputSchema: {
-        type: "object",
-        properties: {
-          commandPath: {
-            type: "array",
-            items: { type: "string" },
-            description: "Preferred: full command path to drill into.",
-          },
-          sub: { type: "string", description: "Legacy alias for a single subcommand name. Prefer commandPath." },
-          args: { type: "array", items: { type: "string" }, description: "Extra args forwarded verbatim." },
-        },
-        additionalProperties: false,
-      },
-      dispatch: { kind: "help" },
-    },
-    {
-      name: `${serviceName}_run`,
-      description:
-        `Gateway meta-tool: invoke a tool on the wrapped MCP service "${serviceName}" ` +
-        `by name. commandPath is forwarded as the underlying tool name; args become the ` +
-        `tool arguments. Use this when you need to reach a tool that isn't exposed as ` +
-        `a top-level MCP tool (e.g. tool_mode=dual / triple mode). ` +
-        (adapter === "cli" ? "responseMode is a Gateway parameter, never a CLI flag; auto_json: true is an opt-in per-service setting for legacy callers. Prefer structured for expected JSON, text for plain text, and mcp for known native envelopes; see the input property for exact behavior." : ""),
-      inputSchema: {
-        type: "object",
-        properties: {
-          commandPath: {
-            type: "array",
-            items: { type: "string" },
-            description: "Tool name (one-element array), e.g. ['list_things'].",
-          },
-          args: runArgsSchema,
-          stdin: { type: "string", description: "Optional: piped into the tool's stdin." },
-          ...responseModeProperty,
-        },
-        additionalProperties: false,
-      },
-      dispatch: { kind: "run" },
-    },
-  ];
-}
-
-/**
- * Apply the configured tool_mode to an mcp-stdio / mcp-http catalog.
- *  - normal: keep every upstream tool as-is.
- *  - dual:   replace the catalog with `<svc>_help` + `<svc>_run`.
- *  - triple: replace the catalog with `<svc>_help` + `<svc>_run` (workspace
- *            is appended separately by the boot loop).
- * Returns the new per-service tool array.
- */
-function applyToolModeToMcpCatalog(tools, svc, toolMode, serviceName) {
-  if (toolMode === "normal") return tools;
-  return syntheticHelpRunSpecs(serviceName, svc.adapter);
-}
 
 for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) {
   let svc = configuredSvc;
@@ -469,40 +376,29 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
         helpTimeoutMs: svc.timeout_ms,
       },
     );
-  } else if (svc.adapter === "mcp-stdio") {
-    const { tools, client, close } = await discoverStdioMcp({
-      name: serviceName,
-      command: svc.command,
-      args: svc.args || [],
-      env: svc.env || {},
-      cwd: svc.cwd,
-    });
-    const mcpToolMode = resolveToolMode(svc);
-    // Preserve the upstream catalog BEFORE applyToolModeToMcpCatalog replaces
-    // it under dual / triple mode. The synthetic help tool needs to list the
-    // original upstream tool names so callers know what to pass via
-    // `<svc>_run` commandPath. Without this snapshot the help page would only
-    // advertise the synthetic `<svc>_help` and `<svc>_run` themselves.
-    perServiceUpstreamMcpTools[serviceName] = tools;
-    perServiceTools[serviceName] = applyToolModeToMcpCatalog(tools, svc, mcpToolMode, serviceName);
-    perServiceCallers[serviceName] = {
-      callTool: (name, args) => client.callTool({ name, arguments: args ?? {} }),
-      close,
-    };
-  } else if (svc.adapter === "mcp-http") {
-    const { tools, client, close } = await discoverHttpMcp({
-      name: serviceName,
-      url: svc.url,
-      headers: svc.headers || {},
-      auth: svc.auth || {},
-    });
-    const mcpToolMode = resolveToolMode(svc);
-    perServiceUpstreamMcpTools[serviceName] = tools;
-    perServiceTools[serviceName] = applyToolModeToMcpCatalog(tools, svc, mcpToolMode, serviceName);
-    perServiceCallers[serviceName] = {
-      callTool: (name, args) => client.callTool({ name, arguments: args ?? {} }),
-      close,
-    };
+  } else if (svc.adapter === "mcp-stdio" || svc.adapter === "mcp-http") {
+    const legacyMode = resolveToolMode(svc);
+    if (legacyMode !== "normal") {
+      console.error(
+        `[boot] ${serviceName}: ${svc.adapter} uses direct MCP mapping; ignoring CLI tool_mode=${legacyMode}. ` +
+        "Use the individual upstream tool names; gateway-generated help/run are no longer exposed for MCP adapters.",
+      );
+    }
+    let upstream;
+    try {
+      upstream = svc.adapter === "mcp-stdio"
+        ? await discoverStdioMcp({
+            name: serviceName, command: svc.command, args: svc.args || [],
+            env: svc.env || {}, cwd: svc.cwd,
+          })
+        : await discoverHttpMcp({
+            name: serviceName, url: svc.url, headers: svc.headers || {}, auth: svc.auth || {},
+          });
+    } catch (error) {
+      throw new Error(`Upstream MCP discovery failed (${serviceName}): ${error.message}`, { cause: error });
+    }
+    perServiceTools[serviceName] = upstream.tools;
+    perServiceCallers[serviceName] = { callTool: upstream.callTool, close: upstream.close };
   } else {
     console.error(`[boot] adapter "${svc.adapter}" not yet implemented (service: ${serviceName})`);
     process.exit(1);
@@ -514,7 +410,11 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
   // configured but invalid path remains a boot-time error.
   let workspaceRuntime = null;
   try {
-    workspaceRuntime = resolveWorkspaceConfig(svc.workspace, boxConfigDir, svc);
+    // Existing explicitly mapped MCP directories remain readable; an MCP
+    // proxy never needs a workspace just because an old YAML says "triple".
+    const workspaceOpts = svc.adapter === "cli" ? svc
+      : { ...svc, tool_mode: resolveToolMode(svc) === "dual" ? "dual" : "normal" };
+    workspaceRuntime = resolveWorkspaceConfig(svc.workspace, boxConfigDir, workspaceOpts);
   } catch (err) {
     console.error(`[boot] ${serviceName}: ${err.message}`);
     process.exit(1);
@@ -560,18 +460,7 @@ const allowedTools = new Set(tools.map((tool) => tool.name));
 const toolByName = new Map(tools.map(tool => [tool.name, tool]));
 
 // 共用业务层:无论 stdio 还是 http 都用这个 createServer
-/**
- * Dispatch synthetic `_help` and `_run` calls. Used for both CLI adapters
- * (where help spawns `<cli> [sub] --help` and run spawns the underlying
- * command verbatim) and mcp-stdio / mcp-http adapters (where help synthesises
- * a gateway-managed help page from the preserved upstream catalog and run
- * forwards through the per-service MCP client).
- *
- * Extracted out of createServer so:
- *   - synthetic dispatch runs BEFORE the mcp forwarding branch, preventing an
- *     upstream tool named `<svc>_help` from shadowing the synthetic one;
- *   - the same handler covers every adapter without duplicating logic.
- */
+/** Dispatch gateway-managed CLI help and run calls. MCP inbounds map directly. */
 async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
   const svc = box.config.services[dispatch.serviceName];
   const serviceCwd = ctxEnv.serviceCwd;
@@ -589,58 +478,6 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
     // underlying CLI command. Workspace operations run in the gateway.
     if (commandPath.length === 1 && commandPath[0] === perServiceWorkspaceToolName[dispatch.serviceName] && perServiceWorkspace[dispatch.serviceName]) {
       return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload) }] };
-    }
-    if (svc.adapter === "mcp-stdio" || svc.adapter === "mcp-http") {
-      const commandPathText = commandPath.length > 0 ? ` ${commandPath.join(" ")}` : "";
-      // Build the synthetic MCP help page from the preserved upstream
-      // catalog (recorded before applyToolModeToMcpCatalog replaced it
-      // under dual / triple mode). In normal mode this is the same as the
-      // active catalog. Callers use these names with `<svc>_run`.
-      const upstream = perServiceUpstreamMcpTools[dispatch.serviceName] || [];
-      const selected = commandPath.length === 1
-        ? upstream.find(t => t.name === commandPath[0])
-        : null;
-      const toolLines = selected
-        ? [
-            `Tool: ${selected.name}`,
-            `Description: ${(selected.description || "").split(/\r?\n/)[0].slice(0, 160)}`,
-            "Input schema:",
-            "```json",
-            JSON.stringify(selected.inputSchema || {}, null, 2),
-            "```",
-          ]
-        : commandPath.length === 0
-          ? upstream.map(t => {
-              const schema = t.inputSchema || {};
-              const properties = Object.keys(schema.properties || {});
-              const required = Array.isArray(schema.required) ? schema.required : [];
-              const summary = [
-                properties.length > 0 ? `props: ${properties.join(", ")}` : null,
-                required.length > 0 ? `required: ${required.join(", ")}` : null,
-              ].filter(Boolean).join("; ");
-              return `  - ${t.name}: ${(t.description || "").split(/\r?\n/)[0].slice(0, 160)}${summary ? ` (${summary})` : ""}`;
-            })
-          : upstream.map(t =>
-              `  - ${t.name}: ${(t.description || "").split(/\r?\n/)[0].slice(0, 160)}`,
-            );
-      const lines = [
-        `Help for MCP service "${dispatch.serviceName}"${commandPathText}.`,
-        `Adapter: ${svc.adapter}.`,
-        `Tool mode: ${resolveToolMode(svc)}.`,
-        "",
-        selected ? "Selected upstream tool:" : "Available upstream tools (use `<svc>_run` with commandPath=['<tool_name>']):",
-        ...toolLines,
-      ];
-      let text = lines.join("\n");
-      const workspaceSection = (commandPath.length === 0 && perServiceWorkspace[dispatch.serviceName])
-        ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload)
-        : "";
-      text += workspaceSection;
-      if (text.length > serviceMaxBytes) {
-        text = text.slice(0, serviceMaxBytes) +
-          `\n\n[TRUNCATED: help was ${text.length} bytes, only first ${serviceMaxBytes} shown.]`;
-      }
-      return { content: [{ type: "text", text }] };
     }
     const argv = [...(svc.args || [])];
     if (commandPath.length > 0) argv.push(...commandPath);
@@ -676,40 +513,6 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
   }
 
   if (kind === "run") {
-    if (svc.adapter === "mcp-stdio" || svc.adapter === "mcp-http") {
-      const caller = perServiceCallers[dispatch.serviceName];
-      if (!caller) {
-        throw new Error(`MCP client missing for service ${dispatch.serviceName}`);
-      }
-      const commandPath = Array.isArray(callArgs.commandPath) ? callArgs.commandPath : [];
-      const upstreamName = commandPath[0];
-      if (!upstreamName) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `${dispatch.serviceName}_run requires commandPath=['<tool_name>'] for MCP adapters.` }],
-        };
-      }
-      const args = callArgs.args;
-      if (Array.isArray(args)) {
-        throw new Error("Invalid args for MCP adapter: expected object, received array");
-      }
-      const result = await caller.callTool(upstreamName, args);
-      const blocks = result.content || [];
-      const textBlocks = blocks.filter(c => c.type === "text");
-      const otherBlocks = blocks.filter(c => c.type !== "text");
-      let text = textBlocks.map(c => c.text).join("\n");
-      if (text.length > serviceMaxBytes) {
-        text = text.slice(0, serviceMaxBytes) +
-          `\n\n[TRUNCATED: text output was ${text.length} bytes, only first ${serviceMaxBytes} shown.]`;
-      }
-      const outBlocks = text.length > 0 ? [{ type: "text", text }] : [];
-      outBlocks.push(...otherBlocks);
-      return {
-        content: outBlocks,
-        ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
-        isError: Boolean(result.isError),
-      };
-    }
     const argv = [...(svc.args || [])];
     const commandPath = Array.isArray(callArgs.commandPath) ? callArgs.commandPath : [];
     if (commandPath.length > 0) argv.push(...commandPath);
@@ -870,63 +673,19 @@ function createServer() {
         }
 
         // Synthetic "help" tool (CLI adapter: `<cli> [sub] --help`) and
-        // synthetic "run" tool (CLI adapter: `<cli> <commandPath...> <args...>`):
-        // execute the underlying CLI verbatim. Same shape works for both — see
-        // the dispatch.kind branches below for adapter-specific handling.
-        //
-        // For mcp-stdio / mcp-http adapters, dispatch.kind=help synthesises a
-        // gateway-managed help page from the preserved upstream catalog (see
-        // upstreamMcpCatalog map below) and dispatch.kind=run forwards to the
-        // per-service MCP client using commandPath[0] as the upstream tool name
-        // and callArgs.args (object or array) as the tool arguments.
-        //
-        // We intercept these BEFORE the mcp forwarding branch so an MCP upstream
-        // tool with an awkward name such as `svc_help` cannot shadow the gateway's
-        // local synthetic one — and so the synthetic handlers don't fall through
-        // to "forward upstream as svc_help".
-        if (tool.dispatch && (tool.dispatch.kind === "help" || tool.dispatch.kind === "run")) {
+        // Gateway-owned help and run only exist for CLI adapters.
+        if (svc.adapter === "cli" && (tool.dispatch?.kind === "help" || tool.dispatch?.kind === "run")) {
           return await dispatchSyntheticCall(tool, dispatch, callArgs, { serviceCwd, serviceTimeout, serviceMaxBytes, serviceEnv });
         }
 
-        // mcp-stdio adapter: forward the call through the per-service MCP client
-        // we set up at boot. No subprocess spawn here — the stdio MCP server is
-        // already running, we just round-trip the JSON-RPC.
+        // MCP inbounds relay the discovered tool directly.
         if (svc.adapter === "mcp-stdio" || svc.adapter === "mcp-http") {
           const caller = perServiceCallers[dispatch.serviceName];
           if (!caller) {
             throw new Error(`MCP client missing for service ${dispatch.serviceName}`);
           }
           const result = await caller.callTool(dispatch.originalName || tool.originalName || name, callArgs);
-          // Forward upstream content blocks faithfully.  Earlier versions of this
-          // adapter flattened everything to text and stringified non-text blocks
-          // as `[image]`, which silently broke image / audio / binary tools.
-          // Now we preserve each block's type and payload so a tool that returns
-          // {type: "image", mimeType, data} stays an image content block on the
-          // way out.  Text blocks still pass through the legacy max-bytes cap.
-          const blocks = result.content || [];
-          const textBlocks = blocks.filter(c => c.type === "text");
-          const otherBlocks = blocks.filter(c => c.type !== "text");
-          let text = textBlocks.map(c => c.text).join("\n");
-          if (text.length > serviceMaxBytes) {
-            const hint = `\n\n[TRUNCATED: text output was ${text.length} bytes, only first ${serviceMaxBytes} shown.]`;
-            text = text.slice(0, serviceMaxBytes) + hint;
-          }
-          const outBlocks = text.length > 0 ? [{ type: "text", text }] : [];
-          outBlocks.push(...otherBlocks);
-          return {
-            content: outBlocks,
-            ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
-            isError: Boolean(result.isError),
-          };
-        }
-
-        // Synthetic "help" / "run" dispatch lives in dispatchSyntheticCall below so
-        // the same handler covers CLI and MCP adapters — and crucially so the
-        // synthetic routes are evaluated BEFORE the mcp-stdio / mcp-http
-        // forwarding branch (an upstream tool named `<svc>_help` would otherwise
-        // shadow the synthetic one).
-        if (tool.dispatch && (tool.dispatch.kind === "help" || tool.dispatch.kind === "run")) {
-          return await dispatchSyntheticCall(tool, dispatch, callArgs, { serviceCwd, serviceTimeout, serviceMaxBytes, serviceEnv });
+          return forwardMcpResult(result, serviceMaxBytes);
         }
 
         const argv = [...(svc.args || [])];
