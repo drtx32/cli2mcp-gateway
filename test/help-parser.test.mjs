@@ -214,34 +214,15 @@ test("discoverTools dualToolMode exposes only <cli>_help and <cli>_run and skips
   // In dualToolMode the recursive walker must be bypassed entirely — the
   // tool list is exactly two synthetic tools regardless of what the
   // wrapped CLI's --help says.
-  const helpByPath = new Map([
-    [JSON.stringify([]), `
-Usage: multica [OPTIONS] COMMAND [ARGS]...
-
-CORE COMMANDS
-  issue:        Work with issues
-  workspace:    Work with workspaces
-`],
-    [JSON.stringify(["issue"]), `
-Usage: multica issue [OPTIONS] COMMAND [ARGS]...
-
-COMMANDS
-  create:    Create a new issue
-  list:      List issues
-`],
-  ]);
-
-  const tools = await discoverTools(
-    "multica",
-    null,
-    {
-      dualToolMode: true,
-      captureHelpFn: async (_cmd, commandPath) => {
-        const key = JSON.stringify(commandPath);
-        return helpByPath.get(key) || "";
-      },
+  const calls = [];
+  const tools = await discoverTools("multica", null, {
+    dualToolMode: true,
+    captureHelpFn: async (_cmd, commandPath) => {
+      calls.push(commandPath);
+      return "";
     },
-  );
+  });
+  assert.deepEqual(calls, [], "synthetic modes must not start the CLI at boot");
 
   assert.deepEqual(
     tools.map((tool) => tool.name),
