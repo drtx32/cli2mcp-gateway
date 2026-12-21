@@ -258,6 +258,7 @@ const BoxSchema = z.object({
   auth: z.object({
     mode: z.enum(["bearer", "oauth", "auth0", "none"]).default("bearer"),
     token: z.string().optional(),                  // inline (dev)
+    operation_policies_file: z.string().trim().min(1).optional(),
     env_file: z.union([EnvFileEntry, z.array(EnvFileEntry)]).optional(),
     env_var: z.string().optional().default("MCP_TOKEN"),
   }).optional().default({}),
@@ -409,6 +410,12 @@ export function loadBoxConfig(configPath, opts = {}) {
     if (!expanded.auth.token && expanded.auth.mode === "bearer" && process.env[varName]) {
       expanded.auth.token = process.env[varName];
     }
+  }
+
+  // Private/draft bearer policy formats are not interchangeable with
+  // operation policies. Never silently discard a configured authorization file.
+  if (expanded.auth && Object.hasOwn(expanded.auth, "bearer_policies_file")) {
+    throw new Error("box-config: legacy bearer_policies_file requires explicit migration to operation_policies_file");
   }
 
   // 4. Validate via zod.

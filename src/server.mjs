@@ -34,6 +34,10 @@ import { discoverTools, buildArgv, captureHelp, parseSubcommandNames } from "./h
 import { loadBoxConfig, legacyEnvConfig } from "./box-config.mjs";
 import { inspectConfig, parseGatewayOptions } from "./cli-options.mjs";
 import { forwardMcpResult } from "./adapters/mcp-catalog.mjs";
+import {
+  allowsWorkspaceAction, checkedCliArgs, cliOptionSchema, cliToolPath, findCliOperation,
+  getCliOperations, isCliOperationTool, loadOperationPolicies, matchOperationPolicy,
+} from "./operation-policies.mjs";
 import { aggregateTools, buildDispatchTable, pickUpstreamToolMeta, resolveToolCall } from "./tool-aggregator.mjs";
 import { discoverStdioMcp, isStdioMcp } from "./adapters/mcp-stdio.mjs";
 import { discoverHttpMcp } from "./adapters/mcp-http.mjs";
@@ -244,6 +248,14 @@ if (!["bearer", "oauth", "both", "auth0", "none"].includes(env.AUTH_MODE)) {
 env.TOKEN = env.MCP_TOKEN
   || (["oauth", "auth0", "none"].includes(env.AUTH_MODE) ? "" : randomBytes(24).toString("base64url"));
 const oauthNeeded = ["oauth", "both", "auth0"].includes(env.AUTH_MODE) || Boolean(env.AUTH0_ISSUER);
+const operationPolicySetting = box.config.auth?.operation_policies_file;
+const operationPolicyFile = operationPolicySetting ? resolve(dirname(resolve(box.path)), operationPolicySetting) : null;
+if (operationPolicyFile) {
+  if (!wantHttp || env.AUTH_MODE !== "bearer" || oauthNeeded) {
+    throw new Error("operation_policies_file requires HTTP bearer-only authentication");
+  }
+  loadOperationPolicies(operationPolicyFile);
+}
 if (oauthNeeded && !env.PUBLIC_ENDPOINT.startsWith("https://")
     && env.HOST !== "127.0.0.1" && env.HOST !== "localhost") {
   console.error("OAuth public deployments require PUBLIC_ENDPOINT=https://...");
@@ -584,7 +596,77 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
   throw new Error(`dispatchSyntheticCall: unknown dispatch kind "${kind}"`);
 }
 
-function createServer() {
+const responseModes = ["auto", "text", "structured", "mcp"];
+const scopedPathSchema = { type: "array", items: { type: "string" }, maxItems: 64 };
+
+function scopedToolView(policy, tool) {
+  const dispatch = toolDispatch.get(tool.name);
+  if (!dispatch) return null;
+  const service = dispatch.serviceName;
+  const kind = tool.dispatch?.kind;
+  if (kind === "workspace") {
+    const schema = tool.inputSchema;
+    const actions = schema.properties.subcommand.enum.filter(action => allowsWorkspaceAction(policy, service, action));
+    if (!actions.length) return null;
+    const properties = {
+      ...schema.properties,
+      subcommand: { type: "string", enum: actions },
+    };
+    if (!actions.includes("upload")) delete properties.mediaType;
+    if (!actions.includes("extract")) delete properties.destination;
+    return {
+      ...tool, description: "Managed workspace. Enabled operations for this connection: " + actions.join(", "),
+      inputSchema: { ...schema, properties },
+    };
+  }
+  const adapter = box.config.services[service]?.adapter;
+  if (adapter === "mcp-http" || adapter === "mcp-stdio" || (adapter === "auto" && perServiceCallers[service])) {
+    return !["help", "run"].includes(kind) && policy.mcp_tools.includes(tool.name) ? tool : null;
+  }
+  if (adapter !== "cli" && adapter !== "auto") return null;
+  if (kind === "help" || kind === "run") {
+    if (!getCliOperations(policy, service).length) return null;
+    if (kind === "help") return {
+      ...tool,
+      description: "Show the CLI operation paths and named arguments allowed for this connection.",
+      inputSchema: { type: "object", properties: { commandPath: scopedPathSchema }, additionalProperties: false },
+    };
+    const opts = tool.inputSchema.properties.responseMode;
+    return {
+      ...tool,
+      description: "Run one authorized CLI operation by its exact path, with approved named options. " + opts.description,
+      inputSchema: {
+        type: "object",
+        properties: {
+          commandPath: { ...scopedPathSchema, minItems: 1 },
+          args: { type: "object", description: "Approved named options. Call the scoped help tool for the operation schema." },
+          responseMode: opts,
+        },
+        required: ["commandPath"], additionalProperties: false,
+      },
+    };
+  }
+  if (!isCliOperationTool(tool)) return null;
+  const op = findCliOperation(policy, service, cliToolPath(tool));
+  return op ? { ...tool, inputSchema: cliOptionSchema(op) } : null;
+}
+
+function scopedHelp(policy, service, args) {
+  if (Object.keys(args).some(key => key !== "commandPath") ||
+      (args.commandPath !== undefined && !Array.isArray(args.commandPath))) {
+    return cliFailure("operation_not_allowed", "Scoped help only accepts commandPath.");
+  }
+  const operation = args.commandPath?.length ? findCliOperation(policy, service, args.commandPath) : null;
+  if (args.commandPath?.length && !operation) {
+    return cliFailure("operation_not_allowed", "CLI operation is not authorized.");
+  }
+  const value = operation
+    ? { commandPath: operation.path, args: cliOptionSchema(operation), responseMode: responseModes }
+    : { operations: getCliOperations(policy, service).map(op => ({ commandPath: op.path, args: cliOptionSchema(op) })), responseMode: responseModes };
+  return { content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value };
+}
+
+function createServer(policy) {
   const server = new Server(
     { name: "cli2mcp-gateway", version: "1.0.0" },
     { capabilities: { tools: {} } },
@@ -597,7 +679,7 @@ function createServer() {
     // downstream client still sees the full tool contract. It also never
     // returns `execution` — see UPSTREAM_TOOL_META_FIELDS for why a task
     // support declaration must not be proxied we cannot honour.
-    tools: tools.map((tool) => ({
+    tools: (policy ? tools.map(tool => scopedToolView(policy, tool)).filter(Boolean) : tools).map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: tool.inputSchema,
@@ -610,6 +692,9 @@ function createServer() {
         const { name, arguments: callArgs = {} } = request.params;
         const tool = toolByName.get(name);
         if (!tool) throw new Error(`Tool not allowlisted: ${name}`);
+        if (policy && !scopedToolView(policy, tool)) {
+          return cliFailure("operation_not_allowed", "Tool is not authorized for this connection.");
+        }
 
         // Look up the owning service from the dispatch table so per-call
         // dispatch (CLI command, cwd, timeout, env) comes from box config.
@@ -617,13 +702,44 @@ function createServer() {
         if (!dispatch) throw new Error(`Tool dispatch missing: ${name}`);
         // Log only the command/subcommand path. Never include callArgs.args,
         // positional values, stdin, or any other user-supplied parameter values.
-        info = toolCallInfo(name, tool, callArgs);
+        if (!policy) info = toolCallInfo(name, tool, callArgs);
         const svc = box.config.services[dispatch.serviceName];
         if (!svc) throw new Error(`Service not found for tool ${name}: ${dispatch.serviceName}`);
         const serviceCwd = svc.cwd || env.CLI_CWD;
         const serviceTimeout = svc.timeout_ms || env.CLI_TIMEOUT_MS;
         const serviceMaxBytes = svc.max_output_bytes || env.CLI_MAX_OUTPUT_BYTES;
         const serviceEnv = buildServiceEnv(process.env, svc.env || {});
+        let scopedArgv;
+        if (policy) {
+          const kind = tool.dispatch?.kind;
+          if (kind === "help") return scopedHelp(policy, dispatch.serviceName, callArgs);
+          if (kind === "run") {
+            const op = findCliOperation(policy, dispatch.serviceName, callArgs.commandPath);
+            if (!op || Object.keys(callArgs).some(key => !["commandPath", "args", "responseMode"].includes(key))) {
+              return cliFailure("operation_not_allowed", "CLI operation is not authorized.");
+            }
+            if (callArgs.responseMode !== undefined && !responseModes.includes(callArgs.responseMode)) {
+              return cliFailure("invalid_response_mode", "Invalid Gateway responseMode.");
+            }
+            try { scopedArgv = checkedCliArgs(op, callArgs.args); }
+            catch (error) { return cliFailure("invalid_operation_arguments", error.message); }
+            return await dispatchSyntheticCall(tool, dispatch, {
+              commandPath: op.path, args: scopedArgv, responseMode: callArgs.responseMode,
+            }, { serviceCwd, serviceTimeout, serviceMaxBytes, serviceEnv });
+          }
+          if (kind === "workspace") {
+            const advertised = tool.inputSchema.properties.subcommand.enum;
+            if (!advertised.includes(callArgs.subcommand) ||
+                !allowsWorkspaceAction(policy, dispatch.serviceName, callArgs.subcommand)) {
+              return cliFailure("operation_not_allowed", "Workspace action is not authorized.");
+            }
+          } else if (isCliOperationTool(tool)) {
+            const op = findCliOperation(policy, dispatch.serviceName, cliToolPath(tool));
+            if (!op) return cliFailure("operation_not_allowed", "CLI operation is not authorized.");
+            try { scopedArgv = checkedCliArgs(op, callArgs); }
+            catch (error) { return cliFailure("invalid_operation_arguments", error.message); }
+          }
+        }
 
         // Synthetic "workspace" tool: read-only managed workspace. Returns a
         // JSON-serialisable result envelope (dir / list / stat) directly, or an
@@ -647,7 +763,7 @@ function createServer() {
             if (!runtime.allowUpload || !issueWorkspaceUploadTicket) {
               return { isError: true, content: [{ type: "text", text: "Workspace upload is not enabled." }] };
             }
-            if (!extra?.authInfo?.scopes?.includes("tools:write")) {
+            if (!policy && !extra?.authInfo?.scopes?.includes("tools:write")) {
               return { isError: true, content: [{ type: "text", text: "Workspace upload requires tools:write." }] };
             }
             if (Object.keys(callArgs).some(key => key !== "subcommand" && key !== "mediaType")) {
@@ -694,7 +810,7 @@ function createServer() {
           : (tool.dispatch.subcommand ? [tool.dispatch.subcommand] : []);
         if (commandPath.length > 0) argv.push(...commandPath);
         try {
-          argv.push(...buildArgv(tool.dispatch.shape, callArgs));
+          argv.push(...(policy ? scopedArgv : buildArgv(tool.dispatch.shape, callArgs)));
         } catch (error) {
           return { content: [{ type: "text", text: error.message }], isError: true };
         }
@@ -708,7 +824,7 @@ function createServer() {
             env: serviceEnv,
             extendEnv: false,  // strip parent process env (incl. hermes task tokens) — see service-env.mjs
             encoding: "buffer",
-            input: typeof callArgs.stdin === "string" ? callArgs.stdin : undefined,
+            input: !policy && typeof callArgs.stdin === "string" ? callArgs.stdin : undefined,
           });
         } catch (error) {
           const elapsedMs = Math.round(Number(process.hrtime.bigint() - startedAt) / 1e6);
@@ -869,6 +985,18 @@ async function runHttp() {
   async function authorized(req, res) {
     const header = req.headers.authorization || "";
     const supplied = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (operationPolicyFile) {
+      let policy;
+      try { policy = matchOperationPolicy(operationPolicyFile, supplied); }
+      catch { res.status(503).json({ error: "authentication unavailable" }); return false; }
+      if (!policy) {
+        res.status(401).set("WWW-Authenticate", 'Bearer realm="cli2mcp-gateway"').json({ error: "unauthorized" });
+        return false;
+      }
+      req.operationPolicy = policy;
+      req.auth = { token: "", clientId: "gateway", scopes: [] };
+      return true;
+    }
     const bearerOk = ["bearer", "both"].includes(env.AUTH_MODE) && env.TOKEN && safeEqual(supplied, env.TOKEN);
     const oauthToken = oauthTokens.get(supplied);
     const oauthOk = oauthNeeded && oauthToken && oauthToken.expiresAt > Date.now();
@@ -1186,22 +1314,34 @@ async function runHttp() {
 
   // ----- 5.4 /mcp endpoint -----
   const transports = new Map();
+  const sessionPolicies = new Map();
   app.all(env.MCP_PATH, async (req, res) => {
     if (!(await authorized(req, res))) return;
     res.set("Cache-Control", "no-store");
     const sessionId = req.headers["mcp-session-id"];
     let transport = sessionId ? transports.get(sessionId) : undefined;
+    const policy = req.operationPolicy;
+    if (policy && sessionId && (!transport || sessionPolicies.get(sessionId) !== policy.sessionKey)) {
+      res.status(404).json({ jsonrpc: "2.0", error: { code: -32000, message: "MCP session not found for this credential" }, id: null });
+      return;
+    }
 
     try {
       if (!transport && req.method === "POST" && isInitializeRequest(req.body)) {
         transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (id) => transports.set(id, transport),
+          onsessioninitialized: (id) => {
+            transports.set(id, transport);
+            if (policy) sessionPolicies.set(id, policy.sessionKey);
+          },
         });
         transport.onclose = () => {
-          if (transport.sessionId) transports.delete(transport.sessionId);
+          if (transport.sessionId) {
+            transports.delete(transport.sessionId);
+            sessionPolicies.delete(transport.sessionId);
+          }
         };
-        await createServer().connect(transport);
+        await createServer(policy).connect(transport);
       }
 
       if (!transport) {
