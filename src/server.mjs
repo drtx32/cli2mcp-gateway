@@ -45,6 +45,7 @@ import {
   appendWorkspaceTool,
   callWorkspace,
   workspaceHelpText,
+  startWorkspaceMaintenance,
 } from "./workspace.mjs";
 
 import { configureWorkspaceTransfer, TRANSFER_PATH } from "./workspace-transfer.mjs";
@@ -509,9 +510,8 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
 
   // Resolve the managed workspace for this service AFTER discovery so we can
   // attach the synthetic workspace tool (when active) onto the per-service
-  // catalog. Triple mode requires workspace.path; the resolver throws a
-  // clear boot-time error when it's missing — we catch it and exit so the
-  // operator sees the actionable error before any traffic flows.
+  // catalog. With no declared path there is nothing to mount. An explicitly
+  // configured but invalid path remains a boot-time error.
   let workspaceRuntime = null;
   try {
     workspaceRuntime = resolveWorkspaceConfig(svc.workspace, boxConfigDir, svc);
@@ -1016,50 +1016,43 @@ async function runStdio() {
   const server = createServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  const workspaceMaintenance = startWorkspaceMaintenance(Object.values(perServiceWorkspace));
 
-  // 父进程看门狗:父进程死了就自杀(防独占资源 / orphan)
-  const parentCheckInterval = setInterval(() => {
-    if (process.ppid === 1) {
-      console.error("[stdio] parent process gone — exiting");
-      process.exit(0);
-    }
-  }, 5_000);
-  parentCheckInterval.unref();
-
-  // stdin EOF → 优雅退出
-  process.stdin.on("end", () => {
-    console.error("[stdio] stdin EOF — shutting down");
-    process.exit(0);
-  });
-
-  // 空闲超时(可选):长期无 request → 退出
-  if (env.STDIO_IDLE_TIMEOUT_SEC > 0) {
-    let idleTimer = setTimeout(() => {
-      console.error(`[stdio] idle ${env.STDIO_IDLE_TIMEOUT_SEC}s — shutting down`);
-      process.exit(0);
-    }, env.STDIO_IDLE_TIMEOUT_SEC * 1000);
-    idleTimer.unref();
-
-    // 任何 request 进来重置定时器(简化版:监听 stdin 数据)
-    process.stdin.on("data", () => {
-      clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        console.error(`[stdio] idle ${env.STDIO_IDLE_TIMEOUT_SEC}s — shutting down`);
-        process.exit(0);
-      }, env.STDIO_IDLE_TIMEOUT_SEC * 1000);
-      idleTimer.unref();
-    });
-  }
-
-  // 优雅退出
-  const shutdown = async (signal) => {
-    console.error(`[stdio] received ${signal} — shutting down`);
+  let shuttingDown = false;
+  let idleTimer;
+  const shutdown = async (reason) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[stdio] ${reason} — shutting down`);
     clearInterval(parentCheckInterval);
-    await server.close().catch(() => {});
+    clearTimeout(idleTimer);
+    const forceExit = setTimeout(() => process.exit(1), 10_000);
+    forceExit.unref();
+    await Promise.allSettled([server.close(), workspaceMaintenance.close()]);
+    clearTimeout(forceExit);
     process.exit(0);
   };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  const parentCheckInterval = setInterval(() => {
+    if (process.ppid === 1) void shutdown("parent process gone");
+  }, 5_000);
+  parentCheckInterval.unref();
+  process.stdin.on("end", () => void shutdown("stdin EOF"));
+
+  if (env.STDIO_IDLE_TIMEOUT_SEC > 0) {
+    const resetIdleTimer = () => {
+      if (shuttingDown) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(
+        () => void shutdown(`idle ${env.STDIO_IDLE_TIMEOUT_SEC}s`),
+        env.STDIO_IDLE_TIMEOUT_SEC * 1000,
+      );
+      idleTimer.unref();
+    };
+    resetIdleTimer();
+    process.stdin.on("data", resetIdleTimer);
+  }
+  process.on("SIGINT", () => void shutdown("received SIGINT"));
+  process.on("SIGTERM", () => void shutdown("received SIGTERM"));
 
   console.error(`[stdio] cli2mcp-gateway (stdio) — tools=${[...allowedTools].join(", ")}`);
 }
@@ -1464,6 +1457,9 @@ async function runHttp() {
   });
 
   // ----- 5.5 启动 + 完整 graceful shutdown -----
+  const workspaceMaintenance = startWorkspaceMaintenance(Object.values(perServiceWorkspace), {
+    sweep: transfer?.maintainWorkspace,
+  });
   const httpServer = app.listen(env.PORT, env.HOST, () => {
     console.log(`cli2mcp-gateway (http) listening on http://${env.HOST}:${env.PORT}/mcp`);
     console.log(`allowlisted tools: ${[...allowedTools].join(", ")}`);
@@ -1496,7 +1492,7 @@ async function runHttp() {
     }, 10_000);
     forceExit.unref();
 
-    await Promise.allSettled([...transportClosePromises, transfer?.close()]);
+    await Promise.allSettled([...transportClosePromises, transfer?.close(), workspaceMaintenance.close()]);
     clearTimeout(forceExit);
     console.log("[shutdown] clean exit");
     process.exit(0);

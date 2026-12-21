@@ -1,8 +1,8 @@
 // workspace.mjs — managed single-root workspace runtime.
 //
-// The gateway exposes a synthetic `<cli>_workspace` tool when a service has
-// `workspace.path` configured (normal mode + workspace) or when the mode
-// explicitly requires it (triple mode). From the agent's side, the workspace
+// The gateway exposes a synthetic `<cli>_workspace` tool in Normal or Triple
+// mode only when the service explicitly configures `workspace.path`.
+// Dual mode never mounts a workspace. From the agent's side, the workspace
 // exposes dir, list, stat, read and (when allowed) archive extraction. From the
 // gateway's side, it's strict: every target is canonicalised against the
 // configured workspace root, every escape attempt (../, symlink, absolute)
@@ -56,6 +56,7 @@ const DEFAULT_MAX_FILES = 10_000;
 const DEFAULT_MAX_READ_BYTES = 16_777_216;       // 16 MiB
 const DEFAULT_MAX_LIST_ENTRIES = 1_000;
 const DEFAULT_TTL_SECONDS = 86_400;             // 1 day
+const DEFAULT_MAINTENANCE_INTERVAL_MS = 60_000;
 
 const IMAGE_MIME = new Map([
   [".png", "image/png"],
@@ -98,30 +99,14 @@ const TEXT_MIME = new Map([
  *   maxListEntries: number,
  *   toolMode: "normal" | "dual" | "triple",
  * } | null}                       null = workspace is not active for this service
- * @throws when the workspace is required (triple mode) but missing/invalid
+ * @throws when a declared workspace cannot be resolved to a directory
  */
 export function resolveWorkspaceConfig(cfg, boxDir, opts = {}) {
   const toolMode = resolveToolMode(opts);
   const rawPath = (cfg && typeof cfg.path === "string") ? cfg.path.trim() : "";
 
-  // Tool exposure gating:
-  //   triple mode → workspace MUST be present and valid; otherwise boot fails
-  //   dual mode   → workspace is ignored entirely (legacy dual_tool_mode compat)
-  //   normal mode → workspace is exposed when configured; absent is OK
-  if (toolMode === "triple" && !rawPath) {
-    throw new Error(
-      "box-config: triple mode requires workspace.path. " +
-      "Configure a workspace.path under the service or switch tool_mode to normal / dual.",
-    );
-  }
-  if (toolMode === "dual") {
-    // Ignore workspace completely. Caller treats the service as workspace-less.
-    return null;
-  }
-  if (!rawPath) {
-    // normal mode without workspace → workspace tool is not exposed.
-    return null;
-  }
+  // A path is opt-in for both Normal and Triple. Dual is always workspace-less.
+  if (toolMode === "dual" || !rawPath) return null;
 
   // Resolve relative paths against box.yaml's directory.
   const absPath = isAbsolute(rawPath) ? rawPath : resolve(boxDir, rawPath);
@@ -151,12 +136,13 @@ export function resolveWorkspaceConfig(cfg, boxDir, opts = {}) {
     );
   }
 
-  return buildRuntime(root, cfg, toolMode);
+  return buildRuntime(root, cfg, toolMode, rootStat);
 }
 
-function buildRuntime(root, cfg, toolMode) {
+function buildRuntime(root, cfg, toolMode, rootStat) {
   return {
     root,
+    rootIdentity: { dev: rootStat.dev, ino: rootStat.ino },
     followSymlinks: cfg.follow_symlinks === true,
     allowHidden: cfg.allow_hidden_files === true,
     allowExtract: cfg.allow_extract === true,
@@ -501,6 +487,87 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
 }
 
 /**
+ * Schedule quota/TTL maintenance once per canonical workspace root per
+ * Gateway process. A slow pass never overlaps another pass. Conflicting
+ * cleanup policies on the same root are left untouched and reported rather
+ * than choosing a policy that could delete another service's files.
+ */
+export function startWorkspaceMaintenance(runtimes, {
+  intervalMs = DEFAULT_MAINTENANCE_INTERVAL_MS,
+  sweep = enforceQuotas,
+  onError = (root, error) => console.error(`[workspace-maintenance] ${root}: ${error.message}`),
+  schedule = setTimeout,
+  unschedule = clearTimeout,
+} = {}) {
+  const byRoot = new Map();
+  const conflicting = new Set();
+  const key = (runtime) => JSON.stringify([
+    runtime.ttlSeconds, runtime.cleanupPolicy, runtime.maxTotalBytes,
+    runtime.maxFileBytes, runtime.maxFiles,
+  ]);
+  for (const runtime of runtimes) {
+    if (!runtime?.root || conflicting.has(runtime.root)) continue;
+    const previous = byRoot.get(runtime.root);
+    if (previous && key(previous) !== key(runtime)) {
+      conflicting.add(runtime.root);
+      byRoot.delete(runtime.root);
+      onError(runtime.root, new Error("conflicting cleanup policies; automatic maintenance disabled for this root"));
+    } else if (!previous) {
+      byRoot.set(runtime.root, runtime);
+    }
+  }
+  // A sweep traverses the entire tree. Another configured root below it
+  // cannot be governed independently; do not choose one policy implicitly.
+  const roots = [...new Set([...byRoot.keys(), ...conflicting])];
+  for (const root of roots) {
+    if (byRoot.has(root) && roots.some(other =>
+      other !== root && (isInside(root, other) || isInside(other, root)))) {
+      byRoot.delete(root);
+      onError(root, new Error("overlapping workspace roots; automatic maintenance disabled for this root"));
+    }
+  }
+  let timer;
+  let active;
+  let stopped = false;
+  function arm() {
+    if (stopped || byRoot.size === 0) return;
+    timer = schedule(() => {
+      timer = undefined;
+      active = (async () => {
+        for (const [root, runtime] of byRoot) {
+          if (stopped) break;
+          try {
+            // Do not follow a root that was replaced or moved since startup.
+            const info = lstatSync(root);
+            if (!info.isDirectory() || realpathSync(root) !== root ||
+                (runtime.rootIdentity &&
+                  (info.dev !== runtime.rootIdentity.dev || info.ino !== runtime.rootIdentity.ino))) {
+              throw new Error("configured workspace root changed");
+            }
+            await sweep(runtime);
+          } catch (error) {
+            onError(root, error);
+          }
+        }
+      })().finally(() => {
+        active = undefined;
+        arm();
+      });
+    }, intervalMs);
+    timer?.unref?.();
+  }
+  arm();
+  return {
+    async close() {
+      stopped = true;
+      if (timer !== undefined) unschedule(timer);
+      timer = undefined;
+      await active;
+    },
+  };
+}
+
+/**
  * Read quota metrics without running cleanup. Useful for `dir` so agents can
  * see how full the workspace is.
  *
@@ -574,15 +641,10 @@ export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstat
  * `workspace.dir` — return the canonical absolute workspace root plus the
  * current quota metrics. The path is what agents should pass to downstream
  * CLI flags like `--output`, `-o`, `--save`, etc. Including the quota state
- * lets the agent see when cleanup will fire next.
- *
- * Runs `enforceQuotas` first so a normal `dir → downstream CLI` workflow
- * actually triggers cleanup even when the caller never invokes `list` or
- * `read`. The metrics reported afterward therefore reflect the post-eviction
- * state, not the pre-call state.
+ * lets the agent inspect current utilization. Scheduled Gateway maintenance
+ * is independent of this query; reading state never deletes files.
  */
 export async function opDir(runtime, { readdirFn = readdir } = {}) {
-  await enforceQuotas(runtime, { readdirFn });
   const quotas = await quotaStats(runtime, { readdirFn });
   return { root: runtime.root, quotas };
 }
@@ -598,12 +660,10 @@ export async function opDir(runtime, { readdirFn = readdir } = {}) {
  * are NEVER recursed into when follow_symlinks is false; when true, the
  * resolved target must remain inside the workspace.
  */
-export async function opList(runtime, args, { readdirFn = readdir } = {}) {
+export async function opList(runtime, args) {
   const target = typeof args?.path === "string" && args.path.length > 0 ? args.path : ".";
   const canonical = canonicaliseInsideRoot(target, runtime);
   const recursive = args?.recursive === true;
-  // Cleanup before listing so the entry set reflects the post-quota state.
-  await enforceQuotas(runtime, { readdirFn });
   const s = await fsStat(canonical);
   if (!s.isDirectory()) {
     throw new Error(`workspace: list target "${args?.path ?? "."}" is not a directory`);
@@ -677,13 +737,12 @@ function walk(absDir, relPrefix, out, limit, recursive, runtime) {
 /**
  * `workspace.stat` — metadata for a single path.
  */
-export async function opStat(runtime, args, { readdirFn = readdir } = {}) {
+export async function opStat(runtime, args) {
   const target = args?.path;
   if (typeof target !== "string" || target.length === 0) {
     throw new Error("workspace: stat requires a path argument");
   }
   const canonical = canonicaliseInsideRoot(target, runtime);
-  await enforceQuotas(runtime, { readdirFn });
   const s = await fsStat(canonical);
   return {
     path: relative(runtime.root, canonical) || ".",
@@ -719,7 +778,7 @@ async function fsStat(p) {
  *   - Unknown / binary / oversized-for-image formats return an error
  *     explaining the constraint, never arbitrary bytes.
  */
-export async function opRead(runtime, args, { readdirFn = readdir } = {}) {
+export async function opRead(runtime, args) {
   const target = args?.path;
   if (typeof target !== "string" || target.length === 0) {
     throw new Error("workspace: read requires a path argument");
@@ -741,10 +800,6 @@ export async function opRead(runtime, args, { readdirFn = readdir } = {}) {
       `workspace.max_read_bytes / max_file_bytes in box.yaml.`,
     );
   }
-  // Opportunistic cleanup before reading — if the workspace is over quota
-  // we drop oldest / largest entries so the read sees a coherent view. This
-  // keeps a long-running session within budget without a background timer.
-  await enforceQuotas(runtime, { readdirFn });
   // Read raw bytes once, then decide content type by extension.
   const bytes = readFileSync(canonical);
   const ext = extOf(canonical);
@@ -894,12 +949,12 @@ export async function callWorkspace(runtime, args, deps = {}) {
   }
   switch (sub) {
     case "dir":   return await opDir(runtime, deps);
-    case "list":  return await opList(runtime, args, deps);
-    case "stat":  return await opStat(runtime, args, deps);
-    case "read":  return await opRead(runtime, args, deps);
+    case "list":  return await opList(runtime, args);
+    case "stat":  return await opStat(runtime, args);
+    case "read":  return await opRead(runtime, args);
     case "extract": return await extractArchive(runtime, args, async () => {
-      await enforceQuotas(runtime, deps);
-      // Use the remaining budget; do not evict live files to make room.
+      // Use the remaining budget; do not evict files to make room.
+      // Scheduled cleanup is independent of the extraction request.
       const usage = await quotaStats(runtime, deps);
       if (usage.permissionErrors.length) throw new Error("workspace: cannot verify extraction quota");
       return usage;
@@ -949,6 +1004,7 @@ export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = f
     "  - Hidden files (leading \".\") are rejected unless allow_hidden_files=true.",
     "  - Per-read byte cap is workspace.max_read_bytes (default 16 MiB).",
     "  - List results are bounded by workspace.max_list_entries.",
+    "  - Queries never delete files. The gateway periodically enforces workspace TTL and quotas.",
     "  - Image files round-trip as MCP image content blocks; binary / oversized",
     "    files fail with a descriptive error rather than dumping raw bytes.",
     "",

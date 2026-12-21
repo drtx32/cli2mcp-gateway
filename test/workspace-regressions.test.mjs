@@ -524,37 +524,29 @@ test("R3-1: enforceQuotas evicts a single file larger than max_file_bytes", asyn
   } finally { cleanup(boxDir); }
 });
 
-// R3-2 (P2): opDir must run enforceQuotas before reporting quota metrics.
-// Otherwise a workflow that only calls `dir` (then dispatches downstream
-// CLIs) lets TTL/quota violations linger indefinitely.
-
-test("R3-2: opDir invokes enforceQuotas so TTL-expired entries don't linger", async () => {
+test("workspace queries do not evict expired files; the maintenance pass does", async () => {
   const boxDir = mkBoxDir();
   try {
-    mkdirSync(resolve(boxDir, "w"), { recursive: true });
-    writeFileSync(resolve(boxDir, "w/stale.txt"), "stale");
-    // Backdate stale.txt past a 5-minute TTL.
-    const oldMtime = new Date(Date.now() - 10 * 60 * 1000);
-    utimesSync(resolve(boxDir, "w/stale.txt"), oldMtime, oldMtime);
-    writeFileSync(resolve(boxDir, "w/fresh.txt"), "fresh");
     const runtime = resolveWorkspaceConfig(
       { path: "./w", ttl_seconds: 300, cleanup_policy: "oldest_first" },
       boxDir,
       { tool_mode: "normal" },
     );
-    // Import opDir for this test (named import; box-config.mjs / workspace.mjs
-    // re-export it). The previous code only called quotaStats here, so the
-    // stale file would survive — the fix routes the call through
-    // enforceQuotas first.
-    const { opDir, quotaStats } = await import("../src/workspace.mjs");
-    const before = await quotaStats(runtime);
-    assert.ok(before.files >= 2, `pre-call: expected >= 2 files, got ${before.files}`);
-    const out = await opDir(runtime);
-    assert.ok(out.quotas.files <= before.files - 1,
-      `post-dir: stale file must be evicted by opDir's enforceQuotas pass; before=${before.files}, after=${out.quotas.files}`);
-    assert.equal(existsSync(resolve(boxDir, "w/stale.txt")), false,
-      "stale file must be deleted by opDir's enforceQuotas");
-    assert.equal(existsSync(resolve(boxDir, "w/fresh.txt")), true);
+    const stale = resolve(boxDir, "w/stale.txt");
+    const fresh = resolve(boxDir, "w/fresh.txt");
+    writeFileSync(stale, "stale");
+    const oldMtime = new Date(Date.now() - 10 * 60 * 1000);
+    utimesSync(stale, oldMtime, oldMtime);
+    writeFileSync(fresh, "fresh");
+
+    assert.equal((await callWorkspace(runtime, { subcommand: "dir" })).quotas.files, 2);
+    assert.ok((await callWorkspace(runtime, { subcommand: "list" })).entries.some(x => x.name === "stale.txt"));
+    assert.equal((await callWorkspace(runtime, { subcommand: "stat", path: "stale.txt" })).kind, "file");
+    assert.equal((await callWorkspace(runtime, { subcommand: "read", path: "stale.txt" })).content[0].text, "stale");
+    assert.equal(existsSync(stale), true);
+    assert.equal((await enforceQuotas(runtime)).deleted, 1);
+    assert.equal(existsSync(stale), false);
+    assert.equal(existsSync(fresh), true);
   } finally { cleanup(boxDir); }
 });
 
@@ -690,8 +682,8 @@ test("R5-1b: root synthetic MCP help includes props and required labels", () => 
 // R5-2 / final P1: quota traversal must fail closed when any subtree cannot
 // be inventoried. Use an injected readdir wrapper so the regression is
 // portable even when tests run as root (chmod 000 does not reliably produce
-// EACCES there). No workspace operation may continue on a partial inventory.
-test("R5-2: quota traversal EACCES/EPERM aborts enforcement, stats, and workspace ops", async () => {
+// EACCES there). Reads that don't need the inventory remain available.
+test("R5-2: quota traversal EACCES/EPERM aborts enforcement and quota reporting", async () => {
   const boxDir = mkBoxDir();
   try {
     mkdirSync(resolve(boxDir, "w/blocked"), { recursive: true });
@@ -735,19 +727,13 @@ test("R5-2: quota traversal EACCES/EPERM aborts enforcement, stats, and workspac
         "quotaStats must refuse partial totals",
       );
 
-      const calls = [
-        { subcommand: "dir" },
-        { subcommand: "list", path: "." },
-        { subcommand: "stat", path: "visible.txt" },
-        { subcommand: "read", path: "visible.txt" },
-      ];
-      for (const args of calls) {
-        await assert.rejects(
-          () => callWorkspace(runtime, args, { readdirFn }),
-          expected,
-          "workspace." + args.subcommand + " must propagate quota traversal failure",
-        );
-      }
+      await assert.rejects(
+        () => callWorkspace(runtime, { subcommand: "dir" }, { readdirFn }),
+        expected,
+        "workspace.dir must not report partial quota totals",
+      );
+      assert.equal((await callWorkspace(runtime, { subcommand: "stat", path: "visible.txt" }, { readdirFn })).kind, "file");
+      assert.equal((await callWorkspace(runtime, { subcommand: "read", path: "visible.txt" }, { readdirFn })).content[0].text, "visible");
 
       // A failed inventory must not trigger eviction based on the visible
       // subset. The visible file remains even though max_files=1.

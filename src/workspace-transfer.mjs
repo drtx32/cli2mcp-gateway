@@ -5,7 +5,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, lstat, readdir, unlink, open, link, realpath, readFile } from "node:fs/promises";
 import { isAbsolute, dirname, join, relative, sep } from "node:path";
 import { MEDIA_LIMITS, normalizeMedia } from "./workspace-media.mjs";
-import { quotaStats } from "./workspace.mjs";
+import { enforceQuotas, quotaStats } from "./workspace.mjs";
 import { createWorkspacePairing } from "./workspace-pairing.mjs";
 
 export const TRANSFER_PATH = "/_cli2mcp/transfer/v1";
@@ -37,7 +37,7 @@ async function inboxFor(runtime) {
     uploadTTL: runtime.ttlSeconds > 0 ? Math.min(TTL, runtime.ttlSeconds * 1000) : TTL };
 }
 
-async function inventory(inbox, { prune = true } = {}) {
+async function inventory(inbox, { pruneExpired = false, includePending = false } = {}) {
   const current = await lstat(inbox.directory);
   if (!current.isDirectory() || !privateOwner(current) || current.dev !== inbox.dev ||
       current.ino !== inbox.ino || await realpath(inbox.directory) !== inbox.directory) {
@@ -47,15 +47,20 @@ async function inventory(inbox, { prune = true } = {}) {
   for (const name of await readdir(inbox.directory)) {
     if (!UPLOAD.test(name) && !TEMP.test(name)) continue;
     const path = join(inbox.directory, name);
-    const info = await lstat(path);
+    let info;
+    try { info = await lstat(path); }
+    catch (error) { if (error.code === "ENOENT") continue; throw error; }
     if (!info.isFile() || !privateOwner(info)) continue;
     const expiresAt = info.mtimeMs + inbox.uploadTTL;
     if (expiresAt <= Date.now()) {
-      if (prune) await unlink(path);
-      continue;
+      if (pruneExpired) {
+        try { await unlink(path); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
+      if (pruneExpired || !includePending) continue;
     }
     const match = UPLOAD.exec(name);
-    if (match) rows.push({ name, fileId: match[1], mediaType: match[2], bytes: info.size, expiresAt });
+    if (match || includePending) rows.push({ name, fileId: match?.[1], mediaType: match?.[2], bytes: info.size, expiresAt });
   }
   return rows;
 }
@@ -197,7 +202,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     next();
   }
   router.get("/workspaces/:workspace/files", scoped, async (req, res) => {
-    const rows = await inventory(req.inbox, { prune: false });
+    const rows = await inventory(req.inbox);
     const own = rows.filter(row => row.name.startsWith(req.transferClient.clientId + "--"));
     const present = ({ name, ...info }) => ({ path: INBOX + "/" + name, ...info });
     const uploadId = req.query.uploadId;
@@ -248,7 +253,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     const tmp = join(inbox.directory, "." + id + ".tmp");
     let staged = false;
     try {
-      const files = await inventory(inbox);
+      const files = await inventory(inbox, { includePending: true });
       if (files.some(file => file.fileId === id && file.name.startsWith(req.uploadOwner + "--"))) {
         return error(res, 409, "upload_already_exists");
       }
@@ -303,18 +308,22 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
   });
   app.use(TRANSFER_PATH, router);
 
-  const sweep = async () => {
-    for (const inbox of selected.values()) {
-      if (inbox.busy) continue;
-      inbox.busy = true;
-      try { await inventory(inbox); }
-      catch (err) { console.error("[workspace-transfer cleanup]", err.code || err.message); }
-      finally { inbox.busy = false; }
+  const byRoot = new Map([...selected.values()].map(inbox => [inbox.root, inbox]));
+  // Use the Gateway's periodic scheduler and the same lock as upload writes.
+  // Expired files still count toward the physical quota until this sweep runs.
+  const maintainWorkspace = async (runtime) => {
+    const inbox = byRoot.get(runtime.root);
+    if (!inbox) return enforceQuotas(runtime);
+    if (inbox.busy) return;
+    inbox.busy = true;
+    try {
+      await inventory(inbox, { pruneExpired: true });
+      await enforceQuotas(runtime);
+    } finally {
+      inbox.busy = false;
     }
   };
-  const timer = setInterval(sweep, 60_000).unref();
-  return { issueUploadTicket, close: async () => {
-    clearInterval(timer);
+  return { issueUploadTicket, maintainWorkspace, close: async () => {
     tickets.clear();
     if (adminServer) await new Promise(resolve => adminServer.close(resolve));
   } };
