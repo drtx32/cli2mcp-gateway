@@ -81,3 +81,18 @@ Disable or roll back by removing the transfer-specific environment variables
 and restarting with the unchanged existing config. Handle existing inbox
 files separately as operator-owned workspace data. See the
 [client skill](../skills/cli2mcp-workspace-client/SKILL.md) for client commands.
+
+### Display name in an upload receipt
+
+`client workspace push` sends the local basename when it is safe to use as
+display metadata. For a one-use ticket, include the optional
+`X-Upload-Filename` header on the upload POST, with the basename encoded by
+JavaScript's `encodeURIComponent` (UTF-8 percent encoding). For example:
+`X-Upload-Filename: %E5%B0%81%E9%9D%A2.png` for `封面.png`.
+
+The name must have the selected media extension and fit in 255 UTF-8 bytes.
+Supply a filename only, not a path. Bad values return HTTP 400
+(`invalid_upload_filename`) before the file is read. Successful responses
+include `originalFilename` when supplied. It is caller-supplied display data,
+returned in the receipt only; keep using `path` for reads. It is not stored as
+a file or written into the media, and does not rename any existing file.

@@ -126,6 +126,7 @@ test("installed entry: admin pair, client push, existing MCP consumes the normal
   await writeFile(wrongType, "visible text");
   await assert.rejects(f.cli("client", "workspace", "push", "first", wrongType), /file type is not allowed/);
   const pushed = JSON.parse((await f.cli("client", "workspace", "push", "first", f.photo)).stdout);
+  assert.equal(pushed.originalFilename, "封面.png");
   assert.match(pushed.path, /^gateway-uploads\/.+\.png$/);
   assert.equal(pushed.sourceSha256, createHash("sha256").update(png).digest("hex"));
   assert.equal(pushed.sha256, createHash("sha256").update(storedPng).digest("hex"));
@@ -237,10 +238,19 @@ test("one-use workspace tickets accept raw uploads without a paired client", { s
   assert.equal((await send(tooBig.token, Buffer.alloc(129))).status, 413);
   assert.deepEqual(await readdir(join(f.dir, "first", "gateway-uploads")), []);
 
-  const outcomes = await Promise.all([send(ticket.token, png), send(ticket.token, png)]);
+  for (const name of ["%2Fcover.png", "folder%5Ccover.png", "a%0Ab.png", "cover.jpg", "%GG", "a".repeat(252) + ".png"]) {
+    const rejected = await send(ticket.token, png, { "X-Upload-Filename": name });
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(await rejected.json(), { error: "invalid_upload_filename" });
+  }
+  const originalFilename = "算力 封面.png";
+  const filenameHeader = { "X-Upload-Filename": encodeURIComponent(originalFilename) };
+  const outcomes = await Promise.all([send(ticket.token, png, filenameHeader), send(ticket.token, png, filenameHeader)]);
   assert.deepEqual(outcomes.map(res => res.status).sort(), [201, 401]);
   const saved = await outcomes.find(res => res.status === 201).json();
   assert.equal(saved.workspace, "first");
+  assert.equal(saved.originalFilename, originalFilename);
+  assert.match(saved.path, /^gateway-uploads\/[a-f0-9-]{36}--[a-f0-9-]{36}\.png$/);
   assert.equal(saved.sourceSha256, createHash("sha256").update(png).digest("hex"));
   assert.deepEqual(await readFile(join(f.dir, "first", saved.path)), storedPng);
   assert.equal((await lstat(join(f.dir, "first", saved.path))).mode & 0o777, 0o600);

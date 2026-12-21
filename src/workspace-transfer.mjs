@@ -6,6 +6,7 @@ import { mkdir, lstat, readdir, unlink, open, link, realpath, readFile } from "n
 import { isAbsolute, dirname, join, relative, sep } from "node:path";
 import { MEDIA_LIMITS, normalizeMedia } from "./workspace-media.mjs";
 import { enforceQuotas, quotaStats } from "./workspace.mjs";
+import { parseUploadName, UPLOAD_NAME_HEADER } from "./workspace-upload-name.mjs";
 import { createWorkspacePairing } from "./workspace-pairing.mjs";
 
 export const TRANSFER_PATH = "/_cli2mcp/transfer/v1";
@@ -176,11 +177,13 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     if ((bytes != null && (!Number.isSafeInteger(bytes) || bytes < 1)) ||
         (hash != null && !/^[0-9a-f]{64}$/.test(hash))) return error(res, 400, "invalid_upload_metadata");
     if (bytes != null && bytes > limit) return error(res, 413, "file_too_large");
+    const originalFilename = parseUploadName(req.get(UPLOAD_NAME_HEADER), kind);
+    if (originalFilename === null) return error(res, 400, "invalid_upload_filename");
     req.transferTicket = ticket;
     req.transferWorkspace = workspace;
     req.inbox = selected.get(workspace);
     req.uploadOwner = randomUUID();
-    req.upload = { kind, bytes, hash, id: randomUUID(), limit };
+    req.upload = { kind, bytes, hash, id: randomUUID(), limit, originalFilename };
     next();
   }, reserveBuffer, (req, res, next) =>
     express.raw({ limit: req.upload.limit, inflate: false, type: "application/octet-stream" })(req, res, next),
@@ -227,7 +230,9 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     if (bytes > limit) return error(res, 413, "file_too_large");
     const length = req.get("Content-Length");
     if (length != null && (Number(length) !== bytes)) return error(res, 400, "upload_integrity");
-    req.upload = { kind: ext, bytes, hash, id, limit };
+    const originalFilename = parseUploadName(req.get(UPLOAD_NAME_HEADER), ext);
+    if (originalFilename === null) return error(res, 400, "invalid_upload_filename");
+    req.upload = { kind: ext, bytes, hash, id, limit, originalFilename };
     req.transferWorkspace = req.params.workspace;
     req.uploadOwner = req.transferClient.clientId;
     next();
@@ -293,6 +298,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
         workspace: req.transferWorkspace, fileId: id, path: INBOX + "/" + name,
         mediaType: kind, bytes: media.length, sha256: outputHash,
         sourceBytes: req.body.length, sourceSha256: sourceHash,
+        originalFilename: manifest.originalFilename,
         expiresAt: (await lstat(join(inbox.directory, name))).mtimeMs + inbox.uploadTTL,
       });
     } finally {
