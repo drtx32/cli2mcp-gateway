@@ -18,12 +18,12 @@ const operation = z.object({
   path: z.array(word).min(1).max(64),
   args: z.record(key, argSpec).default({}),
 }).strict();
-const workspaceAction = z.enum(["dir", "list", "stat", "read", "extract", "upload"]);
+const workspaceAction = z.enum(["dir", "list", "stat", "read", "extract", "upload", "transfer_export", "transfer_import", "transfer", "transfer_status"]);
 const policySchema = z.object({
   name: id,
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
   cli: z.record(id, z.array(operation).min(1).max(256)).default({}),
-  workspace: z.record(id, z.array(workspaceAction).min(1).max(6)).default({}),
+  workspace: z.record(id, z.array(workspaceAction).min(1).max(10)).default({}),
   mcp_tools: z.array(id).max(512).default([]),
 }).strict();
 const maxPolicyBytes = 262144;

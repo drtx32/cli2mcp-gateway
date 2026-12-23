@@ -147,6 +147,8 @@ function buildRuntime(root, cfg, toolMode, rootStat) {
     allowHidden: cfg.allow_hidden_files === true,
     allowExtract: cfg.allow_extract === true,
     allowUpload: cfg.allow_upload === true,
+    allowTransfer: cfg.allow_transfer === true,
+    transferTypes: cfg.transfer_types,
     maxTotalBytes: numOrPos(cfg.max_total_bytes, DEFAULT_MAX_TOTAL_BYTES),
     maxFileBytes: numOrPos(cfg.max_file_bytes, DEFAULT_MAX_FILE_BYTES),
     maxFiles: numOrPos(cfg.max_files, DEFAULT_MAX_FILES),
@@ -866,14 +868,14 @@ function looksLikeUtf8(bytes) {
  * one tool covers all four operations. Naming and description are designed
  * to match the existing `<cli>_help` / `<cli>_run` synthetic-tool style.
  */
-export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = false) {
+export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = false, allowTransfer = false) {
   if (typeof toolName !== "string" || !toolName.endsWith("_workspace")) {
     throw new Error("workspace tool name must use the <cli>_workspace namespace");
   }
   return {
     name: toolName,
     description:
-      `Gateway meta-tool: ${allowExtract || allowUpload ? "limited" : "read-only"} access to the managed workspace for this service. Call \`${toolName}(subcommand=\"dir\")\` first when you need an output / save / download path — ` +
+      `Gateway meta-tool: ${allowExtract || allowUpload || allowTransfer ? "limited" : "read-only"} access to the managed workspace for this service. Call \`${toolName}(subcommand=\"dir\")\` first when you need an output / save / download path — ` +
       "the gateway returns a canonical absolute path you can pass directly to " +
       "downstream CLI flags (e.g. `--output`, `-o`, `--save`). " +
       "Subcommands: dir (returns the canonical workspace root), " +
@@ -885,13 +887,14 @@ export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = 
       "PNG / JPEG / GIF / WebP. " +
       (allowExtract ? "extract: unpack a supported archive into a new workspace directory; path and destination must both be relative. " : "") +
       (allowUpload ? "upload: issue a short-lived POST ticket for a file of the requested mediaType. The MCP call does not send file bytes. " : "") +
-      "General writes, copies, moves, execution, and URL downloads are not available here.",
+      (allowTransfer ? "transfer_export: prepare an artifact reference; transfer_import: authorize one incoming artifact (and pull remote bytes if sourceOrigin/exportTicket specified); transfer: same-Gateway copy with the one-use import ticket; transfer_status: retrieve the receipt. " : "") +
+      "General writes, arbitrary copies, moves, execution, and URL downloads are not available here.",
     inputSchema: {
       type: "object",
       properties: {
         subcommand: {
           type: "string",
-          enum: ["dir", "list", "stat", "read", ...(allowExtract ? ["extract"] : []), ...(allowUpload ? ["upload"] : [])],
+          enum: ["dir", "list", "stat", "read", ...(allowExtract ? ["extract"] : []), ...(allowUpload ? ["upload"] : []), ...(allowTransfer ? ["transfer_export", "transfer_import", "transfer", "transfer_status"] : [])],
           description: "Required: which workspace operation to run.",
         },
         path: {
@@ -903,6 +906,14 @@ export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = 
         },
         ...(allowExtract ? { destination: { type: "string", description: "extract only: new, relative destination directory." } } : {}),
         ...(allowUpload ? { mediaType: { type: "string", enum: ["png", "wav", "mp4"], description: "upload only: file type; subject to this workspace’s allowlist." } } : {}),
+        ...(allowTransfer ? {
+          exportId: { type: "string", description: "Transfer artifact reference returned by transfer_export." },
+          transferId: { type: "string", description: "Transfer ID returned by transfer_import." },
+          ticket: { type: "string", description: "One-use import capability returned by transfer_import; never a primary bearer token." },
+          destinationOrigin: { type: "string", description: "Optional configured target Gateway origin for remote transfer_export." },
+          sourceOrigin: { type: "string", description: "Configured source Gateway origin from remote transfer_export." },
+          exportTicket: { type: "string", description: "One-use source capability for remote transfer_import." },
+        } : {}),
         recursive: {
           type: "boolean",
           description: "list only: descend into subdirectories. Default false.",
@@ -972,13 +983,13 @@ export async function callWorkspace(runtime, args, deps = {}) {
  * Describes the four ops, the security model, and the agent workflow. Mirrors
  * the inline style of the gateway's other help output.
  */
-export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = false, allowUpload = false) {
+export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = false, allowUpload = false, allowTransfer = false) {
   return [
     "Managed workspace for this gateway service.",
     "",
-    allowExtract || allowUpload ? "Read operations plus explicitly enabled operations within one workspace." : "Read-only access to a single canonical absolute path.",
+    allowExtract || allowUpload || allowTransfer ? "Read operations plus explicitly enabled operations within one workspace." : "Read-only access to a single canonical absolute path.",
     "The gateway never",
-    "fetches URLs into this directory and never exposes write/delete/move/copy.",
+    "fetches arbitrary URLs into this directory or exposes general write/delete/move/copy.",
     "",
     "When to use it:",
     `  - Call ${toolName}(subcommand="dir") first when you need to pass an --output /`,
@@ -993,6 +1004,7 @@ export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = f
       "    Both paths are workspace-relative. Destination must not exist.",
     ] : []),
     ...(allowUpload ? [`  ${toolName}(subcommand="upload", mediaType="png") → one-time HTTP POST ticket`] : []),
+    ...(allowTransfer ? ["  transfer_export(path) → exportId; transfer_import(exportId) → transferId and ticket", "  transfer(exportId, transferId, ticket) → target-owned receipt; transfer_status(transferId) → status", "  Cross-Gateway: transfer_export(path,destinationOrigin) then transfer_import(exportId,sourceOrigin,exportTicket) on target. Both grants and operator-configured origins are required."] : []),
     `  ${toolName}(subcommand="dir")                → { root: "<canonical absolute path>" }`,
     `  ${toolName}(subcommand="list", path?, recursive?) → { entries: [...], truncated, root }`,
     `  ${toolName}(subcommand="stat", path)         → { path, kind, size, mtime, ctime, mode }`,

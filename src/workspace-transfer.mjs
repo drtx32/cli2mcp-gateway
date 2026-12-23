@@ -3,21 +3,28 @@ import express from "express";
 import { createServer, request } from "node:http";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, lstat, readdir, unlink, open, link, realpath, readFile } from "node:fs/promises";
-import { isAbsolute, dirname, join, relative, sep } from "node:path";
+import { constants } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
+import { isAbsolute, dirname, join, relative, sep, extname, basename } from "node:path";
 import { MEDIA_LIMITS, normalizeMedia } from "./workspace-media.mjs";
-import { enforceQuotas, quotaStats } from "./workspace.mjs";
-import { parseUploadName, UPLOAD_NAME_HEADER } from "./workspace-upload-name.mjs";
+import { enforceQuotas, quotaStats, canonicaliseInsideRoot } from "./workspace.mjs";
+import { allowsWorkspaceAction } from "./operation-policies.mjs";
+import { parseUploadName, validateUploadName, UPLOAD_NAME_HEADER } from "./workspace-upload-name.mjs";
 import { createWorkspacePairing } from "./workspace-pairing.mjs";
 
 export const TRANSFER_PATH = "/_cli2mcp/transfer/v1";
 const INBOX = "gateway-uploads";
 const MAX_FILE = Math.max(...Object.values(MEDIA_LIMITS));
+const TEXT_TYPES = new Set(["txt", "md", "csv", "tsv", "yaml", "yml", "json"]);
+const MAX_TEXT_BYTES = 1024 ** 3;
+const transferLimit = (runtime, kind) => Math.min(runtime.maxFileBytes, TEXT_TYPES.has(kind) ? MAX_TEXT_BYTES : MEDIA_LIMITS[kind]);
 const sha256 = data => createHash("sha256").update(data).digest("hex");
 const TICKET_TTL = 5 * 60 * 1000;
 const TICKET_LIMIT = 256;
 const TTL = 24 * 60 * 60 * 1000;
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
-const UPLOAD = new RegExp("^" + UUID + "--(" + UUID + ")\\.(png|wav|mp4)$");
+const UPLOAD = new RegExp("^" + UUID + "--(" + UUID + ")\\.(png|wav|mp4|txt|md|csv|tsv|yaml|yml|json)$");
 const UPLOAD_ID = new RegExp("^" + UUID + "$");
 const TEMP = new RegExp("^\\." + UUID + "\\.tmp$");
 const sameOrWithin = (root, child) => {
@@ -66,13 +73,23 @@ async function inventory(inbox, { pruneExpired = false, includePending = false }
   return rows;
 }
 
+// Generic text counts against the shared Workspace quota, not the legacy
+// media-only inbox cap. Unknown staging files remain conservatively charged
+// to the media cap until the existing maintenance sweep removes them.
+function mediaInboxOverQuota(inbox, files, additionalBytes, additionalFiles = 1) {
+  const media = files.filter(row => !TEXT_TYPES.has(row.mediaType));
+  return media.length + additionalFiles > Math.min(512, inbox.maxFiles) ||
+    media.reduce((sum, row) => sum + row.bytes, 0) + additionalBytes > Math.min(128 * 1024 * 1024, inbox.maxTotalBytes);
+}
+
 function error(res, status, code) { res.status(status).json({ error: code }); }
 function token(req) { return /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1]; }
 
-export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames, socketPath, mediaFormats }) {
+export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames, socketPath, mediaFormats, currentPolicy, publicEndpoint, peerOrigins }) {
   const pairable = new Set((workspaceNames ?? "").split(",").map(x => x.trim()).filter(Boolean));
   const uploadable = new Set(Object.keys(runtimes).filter(name => runtimes[name]?.allowUpload));
-  const names = new Set([...pairable, ...uploadable]);
+  const transferable = new Set(Object.keys(runtimes).filter(name => runtimes[name]?.allowTransfer && currentPolicy));
+  const names = new Set([...pairable, ...uploadable, ...transferable]);
   if (!names.size) return null;
   if (process.getuid?.() === 0) throw new Error("workspace transfer cannot run as root");
   const requested = mediaFormats ? JSON.parse(mediaFormats) : {};
@@ -96,11 +113,413 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     if (!Array.isArray(accepted) || !accepted.length || accepted.some(kind => !Object.hasOwn(MEDIA_LIMITS, kind))) {
       throw new Error("invalid transfer media types for workspace: " + name);
     }
-    selected.set(name, { ...await inboxFor(runtime), accepted: new Set(accepted) });
+    const transferTypes = runtime.transferTypes ?? accepted;
+    selected.set(name, { ...await inboxFor(runtime), accepted: new Set(accepted), transferAccepted: new Set(transferTypes) });
   }
   if (!selected.size) throw new Error("no transfer workspace selected");
   const pairing = createWorkspacePairing();
   const tickets = new Map();
+  // Same-process direct transfer, phase one of #42. Both grants are scoped
+  // to their independently authenticated Workspace; an import ticket is not
+  // an upload ticket and cannot be redeemed through the HTTP upload route.
+  // The only cross-instance egress targets are exact operator-configured
+  // Gateway origins. A path, redirect, or arbitrary agent URL is never accepted.
+  function canonicalOrigin(value) {
+    if (typeof value !== "string" || value.length > 512) throw new Error("invalid Gateway origin");
+    const url = new URL(value);
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash ||
+        (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname)))) {
+      throw new Error("Gateway peer must be a HTTPS origin or explicit loopback HTTP origin");
+    }
+    return url.origin;
+  }
+  const peers = new Set();
+  if (peerOrigins && transferable.size) {
+    const configured = JSON.parse(peerOrigins);
+    if (!Array.isArray(configured) || configured.length > 64) throw new Error("invalid transfer peer origins");
+    for (const origin of configured) peers.add(canonicalOrigin(origin));
+  }
+  const selfOrigin = peers.size ? canonicalOrigin(publicEndpoint) : null;
+  function peer(value) {
+    const origin = canonicalOrigin(value);
+    if (!peers.has(origin) || origin === selfOrigin) throw new Error("Gateway peer origin not allowed");
+    return origin;
+  }
+  const exports = new Map();
+  const transfers = new Map();
+  const RECEIPT_TTL = 24 * 60 * 60 * 1000;
+  const RECEIPT_LIMIT = 4096;
+  let preparing = 0, copying = 0;
+  const requireGrant = (principal, workspace, action) => {
+    const live = currentPolicy?.(principal?.sha256);
+    if (!live || live.sessionKey !== principal.sessionKey ||
+        !allowsWorkspaceAction(live, workspace, action)) {
+      throw new Error("workspace transfer authorization revoked or missing");
+    }
+  };
+  const identity = policy => ({ sha256: policy.sha256, sessionKey: policy.sessionKey, name: policy.name });
+  const samePrincipal = (left, right) => left.sha256 === right.sha256 && left.sessionKey === right.sessionKey;
+  const expires = () => Date.now() + TICKET_TTL;
+  function pruneTransfers() {
+    const now = Date.now();
+    for (const [id, row] of transfers) {
+      if (row.state !== "running" && (row.receiptExpiresAt ?? row.expiresAt) <= now) transfers.delete(id);
+    }
+    for (const [id, row] of exports) if (row.expiresAt <= now && !row.busy) exports.delete(id);
+    const terminal = [...transfers].filter(([,row]) => row.receiptExpiresAt !== undefined);
+    while (terminal.length >= RECEIPT_LIMIT) transfers.delete(terminal.shift()[0]);
+  }
+  const exact = (args, keys) => {
+    if (Object.keys(args).some(k => !["subcommand", ...keys].includes(k)) ||
+        keys.some(k => typeof args[k] !== "string" || !args[k] || args[k].length > 4096)) {
+      throw new Error("invalid workspace transfer arguments");
+    }
+  };
+  async function withSource(runtime, path, kind, fn) {
+    if (isAbsolute(path) || path.split(/[\\/]+/).some(x => x.startsWith("."))) {
+      throw new Error("transfer requires a non-hidden workspace-relative artifact path");
+    }
+    // Never follow symlinks for an export, even on workspaces which allow reads
+    // through an internal link. Recheck path and inode after opening.
+    const strict = { ...runtime, followSymlinks: false, allowHidden: false };
+    const root = await lstat(runtime.root);
+    if (!root.isDirectory() || root.dev !== runtime.rootIdentity.dev ||
+        root.ino !== runtime.rootIdentity.ino || await realpath(runtime.root) !== runtime.root) {
+      throw new Error("transfer workspace root changed");
+    }
+    const pathAbs = canonicaliseInsideRoot(path, strict);
+    const before = await lstat(pathAbs);
+    const limit = transferLimit(runtime, kind);
+    if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > limit) {
+      throw new Error("transfer source is not a permitted regular file or exceeds limit");
+    }
+    const fd = await open(pathAbs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = await fd.stat();
+      const same = info => info.dev === opened.dev && info.ino === opened.ino &&
+        info.size === opened.size && info.mtimeMs === opened.mtimeMs && info.ctimeMs === opened.ctimeMs;
+      if (!opened.isFile() || !same(before) || canonicaliseInsideRoot(path, strict) !== pathAbs) {
+        throw new Error("transfer source changed");
+      }
+      if (process.platform === "linux" && await realpath("/proc/self/fd/" + fd.fd) !== pathAbs) {
+        throw new Error("transfer source descriptor escaped workspace");
+      }
+      const verify = async () => {
+        if (!same(await fd.stat()) || canonicaliseInsideRoot(path, strict) !== pathAbs ||
+            !same(await lstat(pathAbs))) throw new Error("transfer source changed");
+      };
+      return await fn(fd, opened.size, verify);
+    } finally { await fd.close(); }
+  }
+  async function sourceBytes(runtime, path, kind) {
+    return withSource(runtime, path, kind, async (fd, size, verify) => {
+      const data = Buffer.alloc(size);
+      let offset = 0;
+      while (offset < data.length) {
+        const { bytesRead } = await fd.read(data, offset, data.length - offset, offset);
+        if (!bytesRead) throw new Error("transfer source changed");
+        offset += bytesRead;
+      }
+      await verify();
+      return data;
+    });
+  }
+  async function sourceManifest(fd, size) {
+    const digest = createHash("sha256");
+    const chunk = Buffer.alloc(64 * 1024);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await fd.read(chunk, 0, Math.min(chunk.length, size - offset), offset);
+      if (!bytesRead) throw new Error("transfer source changed");
+      digest.update(chunk.subarray(0, bytesRead)); offset += bytesRead;
+    }
+    return { bytes: size, sha256: digest.digest("hex") };
+  }
+  async function checkQuota(inbox, bytes, generic = false, staged = false) {
+    const files = await inventory(inbox, { includePending: true });
+    const usage = await quotaStats(inbox);
+    if (usage.permissionErrors.length || usage.files + (staged ? 0 : 1) > inbox.maxFiles ||
+        usage.totalBytes + (staged ? 0 : bytes) > inbox.maxTotalBytes ||
+        (!generic && mediaInboxOverQuota(inbox, files, staged ? 0 : bytes, staged ? 0 : 1))) {
+      throw new Error("destination workspace quota exceeded or unavailable");
+    }
+  }
+  async function publishTransfer(inbox, row, transferId, raw, sourceName, check) {
+    const source = row.source;
+    const id = randomUUID(), owner = randomUUID();
+    const name = owner + "--" + id + "." + source.kind;
+    const temp = join(inbox.directory, "." + id + ".tmp");
+    const limit = Math.min(MEDIA_LIMITS[source.kind], inbox.maxFileBytes);
+    if (raw.length !== source.bytes || sha256(raw) !== source.sha256) throw new Error("transfer source changed");
+    const normalized = await normalizeMedia(source.kind, raw, limit);
+    if (normalized.length > limit) throw new Error("destination file too large");
+    await checkQuota(inbox, normalized.length);
+    let staged = false;
+    try {
+      const fd = await open(temp, "wx", 0o600); staged = true;
+      try { await fd.writeFile(normalized); await fd.sync(); } finally { await fd.close(); }
+      const digest = sha256(normalized);
+      if (sha256(await readFile(temp)) !== digest) throw new Error("transfer staging integrity failed");
+      await checkQuota(inbox, 0, false, true);
+      await check();
+      const receipt = { transferId, sourceWorkspace: source.workspace, workspace: row.destination,
+        ...(row.remote ? { sourceGateway: row.origin } : {}),
+        fileId: id, path: INBOX + "/" + name, mediaType: source.kind, bytes: normalized.length,
+        sha256: digest, sourceBytes: raw.length, sourceSha256: source.sha256,
+        originalFilename: validateUploadName(sourceName, source.kind) ? sourceName : undefined,
+        completedAt: Date.now() };
+      await link(temp, join(inbox.directory, name));
+      row.receipt = receipt; row.state = "complete"; row.receiptExpiresAt = Date.now() + RECEIPT_TTL;
+      console.error(JSON.stringify({ event: "workspace_transfer", ...receipt, path: undefined, originalFilename: undefined,
+        sourcePrincipal: source.actor?.name, destinationPrincipal: row.actor.name, status: "complete" }));
+      return receipt;
+    } finally { if (staged) await unlink(temp).catch(() => {}); }
+  }
+  // Generic text artifacts are opt-in per Workspace. We validate UTF-8
+  // and reject binary/control bytes incrementally, copy exact bytes, and never
+  // interpret or execute the content. JSON/YAML syntax is the consumer's job.
+  async function publishTextTransfer(inbox, row, transferId, chunks, sourceName, check) {
+    const source = row.source;
+    if (!TEXT_TYPES.has(source.kind) || source.bytes > transferLimit(inbox, source.kind)) throw new Error("invalid text artifact");
+    await checkQuota(inbox, source.bytes, true);
+    const id = randomUUID(), owner = randomUUID();
+    const name = owner + "--" + id + "." + source.kind;
+    const temp = join(inbox.directory, "." + id + ".tmp");
+    let staged = false;
+    try {
+      const fd = await open(temp, "wx", 0o600); staged = true;
+      const digest = createHash("sha256");
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const validate = str => {
+        if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(str)) throw new Error("binary/control bytes are not allowed in text artifacts");
+      };
+      let received = 0;
+      try {
+        for await (const piece of chunks) {
+          const chunk = Buffer.isBuffer(piece) ? piece : Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength); received += chunk.length;
+          if (received > source.bytes) throw new Error("transfer size mismatch");
+          validate(decoder.decode(chunk, { stream:true }));
+          digest.update(chunk); await fd.writeFile(chunk);
+        }
+        validate(decoder.decode());
+        if (received !== source.bytes || digest.digest("hex") !== source.sha256) throw new Error("transfer integrity mismatch");
+        await fd.sync();
+      } finally { await fd.close(); }
+      // Check the actual staged bytes and configured quota, including the
+      // staging file itself (do not double-count it).
+      const stagedFile = await open(temp, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      let stagedIdentity;
+      try {
+        const st = await stagedFile.stat(); stagedIdentity = st;
+        const manifest = await sourceManifest(stagedFile, st.size);
+        if (!st.isFile() || manifest.bytes !== received || manifest.sha256 !== source.sha256) throw new Error("staging integrity failed");
+      } finally { await stagedFile.close(); }
+      await checkQuota(inbox, 0, true, true);
+      await check();
+      const after = await lstat(temp);
+      if (!after.isFile() || after.dev !== stagedIdentity.dev || after.ino !== stagedIdentity.ino || after.size !== stagedIdentity.size || after.mtimeMs !== stagedIdentity.mtimeMs || after.ctimeMs !== stagedIdentity.ctimeMs) throw new Error("transfer staging changed");
+      const receipt = { transferId, sourceWorkspace: source.workspace, workspace: row.destination,
+        ...(row.remote ? {sourceGateway:row.origin}:{}), fileId:id, path:INBOX+"/"+name, mediaType:source.kind,
+        bytes:received, sha256:source.sha256, sourceBytes:received, sourceSha256:source.sha256,
+        originalFilename: validateUploadName(sourceName,source.kind)?sourceName:undefined, completedAt:Date.now() };
+      await link(temp,join(inbox.directory,name));
+      row.receipt=receipt;row.state="complete";row.receiptExpiresAt=Date.now()+RECEIPT_TTL;
+      console.error(JSON.stringify({event:"workspace_transfer",...receipt,path:undefined,originalFilename:undefined,
+        sourcePrincipal:source.actor?.name,destinationPrincipal:row.actor.name,status:"complete"}));
+      return receipt;
+    } finally { if (staged) await unlink(temp).catch(()=>{}); }
+  }
+  async function receiveRemote(workspace, actor, args) {
+    exact(args, ["exportId", "sourceOrigin", "exportTicket"]);
+    if (!UPLOAD_ID.test(args.exportId) || !/^export_[A-Za-z0-9_-]{43}$/.test(args.exportTicket)) throw new Error("invalid export reference");
+    const origin = peer(args.sourceOrigin);
+    const id = args.exportId; // known before the request, including lost-ack cases
+    if (exports.has(id)) throw new Error("conflicting export reference");
+    const existing = transfers.get(id);
+    if (existing) {
+      if (!existing.remote || existing.origin !== origin || existing.destination !== workspace ||
+          !samePrincipal(existing.actor, actor) || existing.ticketHash !== sha256(args.exportTicket)) throw new Error("transfer not found");
+      // Never initiate a second network copy. The authorized status operation
+      // remains usable even after the source ticket has been consumed.
+      return { transferId: id, status: existing.state, ...(existing.receipt ? { receipt: existing.receipt } : {}) };
+    }
+    const inbox = selected.get(workspace);
+    if (inbox.busy || copying + preparing >= 4 || [...transfers.values()].filter(r => !r.receiptExpiresAt).length >= TICKET_LIMIT) {
+      throw new Error("workspace busy");
+    }
+    // This private import proof is generated only after authenticating the
+    // destination principal. It never crosses the agent/MCP response boundary.
+    const importProof = "import_" + randomBytes(32).toString("base64url");
+    const row = { remote: true, origin, destination: workspace, actor, proofHash: sha256(importProof), proofState: "pending",
+      ticketHash: sha256(args.exportTicket), state: "running", expiresAt: expires(), source: {} };
+    transfers.set(id, row); inbox.busy = true; copying++;
+    const temp = join(inbox.directory, "." + randomUUID() + ".tmp");
+    let staged = false, response;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), TICKET_TTL);
+    try {
+      response = await fetch(origin + TRANSFER_PATH + "/export/" + id, {
+        headers: { Authorization: "Bearer " + args.exportTicket, "X-Transfer-Destination": selfOrigin, "X-Transfer-Import-Proof": importProof, "Accept-Encoding": "identity" },
+        redirect: "error", signal: abort.signal,
+      });
+      if (response.status !== 200 || response.headers.get("content-encoding") ||
+          response.headers.get("content-type") !== "application/octet-stream" || !response.body) throw new Error("remote export request failed");
+      const kind = response.headers.get("x-transfer-media-type");
+      const bytes = Number(response.headers.get("content-length"));
+      const hash = response.headers.get("x-transfer-sha256");
+      const sourceWorkspace = response.headers.get("x-transfer-workspace");
+      if (!inbox.transferAccepted.has(kind) || !Number.isSafeInteger(bytes) || bytes < 1 ||
+          bytes > transferLimit(inbox, kind) || !/^[a-f0-9]{64}$/.test(hash ?? "") ||
+          !/^[a-zA-Z0-9_-]{1,64}$/.test(sourceWorkspace ?? "")) throw new Error("remote export metadata invalid or disallowed");
+      // The source must first have called our authenticated backchannel.
+      // A peer merely returning bytes cannot bypass destination approval.
+      if (row.proofState !== "accepted" || row.source.workspace !== sourceWorkspace || row.source.kind !== kind ||
+          row.source.bytes !== bytes || row.source.sha256 !== hash) throw new Error("remote export differs from jointly authorized manifest");
+      if (TEXT_TYPES.has(kind)) {
+        async function* authorizedChunks() {
+          let lastCheck=0;
+          for await (const chunk of response.body) {
+            if(Date.now()-lastCheck>=250) { requireGrant(actor,workspace,"transfer_import"); lastCheck=Date.now(); }
+            yield chunk;
+          }
+        }
+        return await publishTextTransfer(inbox,row,id,authorizedChunks(),undefined,() => {
+          requireGrant(actor,workspace,"transfer_import");
+          if(row.expiresAt<=Date.now()) throw new Error("transfer authorization expired");
+        });
+      }
+      await checkQuota(inbox, bytes);
+      const fd = await open(temp, "wx", 0o600); staged = true;
+      let received = 0;
+      const digest = createHash("sha256");
+      try {
+        for await (const piece of response.body) {
+          const chunk = Buffer.from(piece);
+          received += chunk.length;
+          if (received > bytes) throw new Error("remote export size mismatch");
+          requireGrant(actor, workspace, "transfer_import");
+          digest.update(chunk); await fd.writeFile(chunk);
+        }
+        if (received !== bytes || digest.digest("hex") !== hash) throw new Error("remote export integrity mismatch");
+        await fd.sync();
+      } finally { await fd.close(); }
+      const raw = await readFile(temp);
+      await unlink(temp); staged = false;
+      return await publishTransfer(inbox, row, id, raw, undefined, () => {
+        requireGrant(actor, workspace, "transfer_import");
+        if (row.expiresAt <= Date.now()) throw new Error("transfer authorization expired");
+      });
+    } catch (err) {
+      row.state = "failed"; row.receiptExpiresAt = Date.now() + RECEIPT_TTL;
+      console.error(JSON.stringify({ event: "workspace_transfer", transferId: id, sourceGateway: origin,
+        destinationWorkspace: workspace, destinationPrincipal: actor.name, status: "failed" }));
+      throw new Error("remote workspace transfer failed (authorization, network, integrity, quota or media validation)");
+    } finally {
+      clearTimeout(timer); abort.abort(); if (staged) await unlink(temp).catch(() => {});
+      inbox.busy = false; copying--;
+    }
+  }
+  async function callWorkspaceTransfer(workspace, policy, args) {
+    if (!transferable.has(workspace)) throw new Error("workspace transfer not enabled");
+    requireGrant(policy, workspace, args.subcommand);
+    const actor = identity(policy);
+    pruneTransfers();
+    if (args.subcommand === "transfer_export") {
+      const remote = args.destinationOrigin !== undefined;
+      exact(args, remote ? ["path", "destinationOrigin"] : ["path"]);
+      const destinationOrigin = remote ? peer(args.destinationOrigin) : null;
+      if (remote) requireGrant(actor, workspace, "transfer");
+      if (exports.size + preparing >= TICKET_LIMIT || preparing + copying >= 4) throw new Error("too many pending transfer exports");
+      const runtime = selected.get(workspace);
+      const kind = extname(args.path).slice(1).toLowerCase();
+      if (!runtime.transferAccepted.has(kind)) throw new Error("source media type not allowed");
+      preparing++;
+      let manifest;
+      try { manifest = await withSource(runtime, args.path, kind, async (fd,size,verify) => {
+        const result = await sourceManifest(fd,size); await verify(); return result;
+      }); }
+      finally { preparing--; }
+      requireGrant(actor, workspace, "transfer_export");
+      const exportId = randomUUID();
+      const row = { workspace, actor, path: args.path, kind, ...manifest, expiresAt: expires(), busy: false };
+      const exportTicket = remote ? "export_" + randomBytes(32).toString("base64url") : null;
+      if (remote) { row.remote = true; row.destinationOrigin = destinationOrigin; row.exportTicketHash = sha256(exportTicket); }
+      exports.set(exportId, row);
+      return { exportId, mediaType: kind, bytes: row.bytes, sha256: row.sha256, expiresAt: row.expiresAt, ...(remote ? { sourceOrigin: selfOrigin, exportTicket } : {}) };
+    }
+    if (args.subcommand === "transfer_import") {
+      if (args.sourceOrigin !== undefined || args.exportTicket !== undefined) return receiveRemote(workspace, actor, args);
+      exact(args, ["exportId"]);
+      const source = exports.get(args.exportId);
+      if (!source || source.remote || source.expiresAt <= Date.now() || source.workspace === workspace) throw new Error("invalid or expired export");
+      requireGrant(source.actor, source.workspace, "transfer_export");
+      const inbox = selected.get(workspace);
+      if (!inbox.transferAccepted.has(source.kind) || source.bytes > transferLimit(inbox, source.kind)) {
+        throw new Error("destination media type or size not allowed");
+      }
+      if ([...transfers.values()].filter(row => !row.receiptExpiresAt).length >= TICKET_LIMIT) throw new Error("too many pending transfers");
+      const transferId = randomUUID(), ticket = "transfer_" + randomBytes(32).toString("base64url");
+      const row = { exportId: args.exportId, source, destination: workspace, actor,
+        ticketHash: sha256(ticket), expiresAt: Math.min(expires(), source.expiresAt), state: "pending" };
+      transfers.set(transferId, row);
+      return { transferId, ticket, expiresAt: row.expiresAt, destination: workspace };
+    }
+    if (args.subcommand === "transfer_status") {
+      exact(args, ["transferId"]);
+      const row = transfers.get(args.transferId);
+      if (!row || !((!row.remote && row.source.workspace === workspace && samePrincipal(row.source.actor, actor)) ||
+          (row.destination === workspace && samePrincipal(row.actor, actor)))) throw new Error("transfer not found");
+      return { transferId: args.transferId, status: row.state, ...(row.receipt ? { receipt: row.receipt } : {}) };
+    }
+    if (args.subcommand !== "transfer") throw new Error("invalid transfer operation");
+    exact(args, ["exportId", "transferId", "ticket"]);
+    const row = transfers.get(args.transferId);
+    if (!row || row.remote || row.state !== "pending" || row.exportId !== args.exportId ||
+        row.source.workspace !== workspace || !samePrincipal(row.source.actor, actor) ||
+        row.ticketHash !== sha256(args.ticket) || row.expiresAt <= Date.now()) throw new Error("invalid or consumed transfer ticket");
+    const source = row.source;
+    requireGrant(source.actor, workspace, "transfer_export");
+    requireGrant(row.actor, row.destination, "transfer_import");
+    const inbox = selected.get(row.destination);
+    if (inbox.busy || source.busy || copying + preparing >= 4) throw new Error("workspace busy");
+    // Consume before any async operation, preventing concurrent redemption.
+    row.state = "running"; inbox.busy = true; source.busy = true; copying++;
+    try {
+      const recheck = () => {
+        requireGrant(source.actor, workspace, "transfer_export");
+        requireGrant(source.actor, workspace, "transfer");
+        requireGrant(row.actor, row.destination, "transfer_import");
+        if (row.expiresAt <= Date.now()) throw new Error("transfer authorization expired");
+      };
+      if (TEXT_TYPES.has(source.kind)) {
+        return await withSource(selected.get(workspace), source.path, source.kind, async (fd,size,verify) => {
+          if (size !== source.bytes) throw new Error("transfer source changed");
+          async function* chunks() {
+            let offset=0;
+            while(offset<size) {
+              const chunk=Buffer.alloc(Math.min(64*1024,size-offset));
+              const {bytesRead}=await fd.read(chunk,0,chunk.length,offset);
+              if(!bytesRead) throw new Error("transfer source changed");
+              offset+=bytesRead; yield chunk.subarray(0,bytesRead);
+            }
+          }
+          return publishTextTransfer(inbox,row,args.transferId,chunks(),basename(source.path),async()=>{await verify();recheck();});
+        });
+      }
+      const raw = await sourceBytes(selected.get(workspace), source.path, source.kind);
+      return await publishTransfer(inbox,row,args.transferId,raw,basename(source.path),recheck);
+    } catch (error) {
+      row.state = "failed"; row.receiptExpiresAt = Date.now() + RECEIPT_TTL;
+      console.error(JSON.stringify({ event: "workspace_transfer", transferId: args.transferId,
+        sourceWorkspace: workspace, destinationWorkspace: row.destination, sourcePrincipal: source.actor.name,
+        destinationPrincipal: row.actor.name, status: "failed" }));
+      // Don't disclose internal filesystem paths or validator details.
+      throw new Error("workspace transfer failed (source, authorization, quota or media validation)");
+    } finally {
+      inbox.busy = false; source.busy = false; copying--;
+    }
+  }
+
 
   function findTicket(req) {
     const secret = token(req);
@@ -150,6 +569,99 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
 
   const router = express.Router();
   router.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+  // Destination backchannel: A can release bytes only after B confirms
+  // a live import grant bound to this export and its exact manifest. A stolen
+  // source bearer and a spoofed destination header do not mint this proof.
+  router.post("/import/authorize", express.json({ limit: "2kb", strict: true }), async (req, res) => {
+    const body = req.body, proof = token(req);
+    const keys = ["exportId", "sourceOrigin", "sourceWorkspace", "mediaType", "bytes", "sha256"];
+    if (!body || Array.isArray(body) || Object.keys(body).length !== keys.length ||
+        keys.some(k => !Object.hasOwn(body, k)) || !UPLOAD_ID.test(body.exportId ?? "") ||
+        !/^import_[A-Za-z0-9_-]{43}$/.test(proof ?? "")) return error(res, 401, "import_not_authorized");
+    const row = transfers.get(body.exportId);
+    if (!row?.remote || row.state !== "running" || row.proofState !== "pending" ||
+        row.expiresAt <= Date.now() || row.proofHash !== sha256(proof) || row.origin !== body.sourceOrigin) {
+      return error(res, 401, "import_not_authorized");
+    }
+    const { sourceWorkspace, mediaType: kind, bytes, sha256: hash } = body;
+    const inbox = selected.get(row.destination);
+    if (!inbox?.transferAccepted.has(kind) || !Number.isSafeInteger(bytes) || bytes < 1 ||
+        bytes > transferLimit(inbox, kind) || !/^[a-f0-9]{64}$/.test(hash ?? "") ||
+        typeof sourceWorkspace !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(sourceWorkspace)) {
+      return error(res, 403, "import_manifest_not_allowed");
+    }
+    row.proofState = "checking";
+    try {
+      requireGrant(row.actor,row.destination,"transfer_import");
+      await checkQuota(inbox,bytes,TEXT_TYPES.has(kind));
+      requireGrant(row.actor,row.destination,"transfer_import");
+      if (row.state !== "running" || row.expiresAt <= Date.now()) throw new Error("import expired");
+      row.source = { workspace: sourceWorkspace, kind, bytes, sha256: hash };
+      row.proofState = "accepted";
+      // Proof is one-use and never returned to an agent nor written to logs.
+      delete row.proofHash;
+      return res.status(204).end();
+    } catch {
+      row.proofState = "denied";
+      delete row.proofHash;
+      return error(res, 403, "import_not_authorized");
+    }
+  });
+  router.get("/export/:id", async (req, res) => {
+    if (req.method !== "GET") return error(res, 405, "method_not_allowed");
+    const row = exports.get(req.params.id), secret = token(req), proof = req.get("X-Transfer-Import-Proof");
+    if (!row?.remote || row.used || row.busy || row.expiresAt <= Date.now() ||
+        !/^export_[A-Za-z0-9_-]{43}$/.test(secret ?? "") || row.exportTicketHash !== sha256(secret) ||
+        req.get("X-Transfer-Destination") !== row.destinationOrigin ||
+        !/^import_[A-Za-z0-9_-]{43}$/.test(proof ?? "")) return error(res, 401, "export_not_authorized");
+    if (copying + preparing >= 4) return error(res, 429, "transfer_busy");
+    try { requireGrant(row.actor, row.workspace, "transfer_export"); requireGrant(row.actor, row.workspace, "transfer"); }
+    catch { return error(res, 401, "export_not_authorized"); }
+    row.busy = true; copying++;
+    try {
+      await withSource(selected.get(row.workspace), row.path, row.kind, async (fd, size, verify) => {
+        const manifest = await sourceManifest(fd, size);
+        await verify();
+        if (manifest.bytes !== row.bytes || manifest.sha256 !== row.sha256) throw new Error("export changed");
+        requireGrant(row.actor,row.workspace,"transfer_export"); requireGrant(row.actor,row.workspace,"transfer");
+        if (row.expiresAt <= Date.now()) throw new Error("export expired");
+        const approval = await fetch(row.destinationOrigin + TRANSFER_PATH + "/import/authorize", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + proof, "Content-Type": "application/json" },
+          body: JSON.stringify({ exportId:req.params.id, sourceOrigin:selfOrigin, sourceWorkspace:row.workspace,
+            mediaType:row.kind, bytes:row.bytes, sha256:row.sha256 }),
+          redirect: "error", signal: AbortSignal.timeout(5_000),
+        });
+        if (approval.status !== 204) { await approval.body?.cancel(); throw new Error("destination import approval not verified"); }
+        requireGrant(row.actor,row.workspace,"transfer_export"); requireGrant(row.actor,row.workspace,"transfer");
+        if (row.expiresAt <= Date.now()) throw new Error("export expired");
+        // Only now is there evidence of both grants. Consume synchronously
+        // before sending any bytes; rejection of a forged proof doesn't burn
+        // the legitimate export capability.
+        row.used = true;
+        res.set({ "Content-Type":"application/octet-stream", "Content-Length":String(size),
+          "X-Transfer-Media-Type":row.kind, "X-Transfer-Sha256":row.sha256, "X-Transfer-Workspace":row.workspace });
+        // Descriptor-based bounded chunks, not whole-file/base64 transport.
+        async function* chunks() {
+          let offset = 0, lastCheck=0;
+          while (offset < size) {
+            if (row.expiresAt <= Date.now()) throw new Error("export expired");
+            if(Date.now()-lastCheck>=250 || offset===0) { requireGrant(row.actor,row.workspace,"transfer_export"); requireGrant(row.actor,row.workspace,"transfer"); lastCheck=Date.now(); }
+            const chunk = Buffer.alloc(Math.min(64 * 1024, size-offset));
+            const {bytesRead} = await fd.read(chunk,0,chunk.length,offset);
+            if (!bytesRead) throw new Error("export changed");
+            offset += bytesRead;
+            yield chunk.subarray(0,bytesRead);
+          }
+        }
+        await pipeline(Readable.from(chunks()),res);
+      });
+      console.error(JSON.stringify({ event:"workspace_export", exportId:req.params.id, workspace:row.workspace,
+        destinationGateway:row.destinationOrigin, principal:row.actor.name, bytes:row.bytes, sha256:row.sha256, status:"complete" }));
+    } catch {
+      if (res.headersSent) res.destroy(); else error(res, 409, "export_failed");
+    } finally { row.busy = false; copying--; }
+  });
   router.post("/pair", express.json({ limit: "1kb" }), (req, res) => {
     const result = pairing.exchange(req.body?.code);
     if (result.error) return error(res, result.error === "invalid_code" ? 401 : 429, result.error);
@@ -271,8 +783,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
         throw err;
       }
       if (media.length > limit) return error(res, 413, "file_too_large");
-      if (files.length >= Math.min(512, inbox.maxFiles) ||
-          files.reduce((total, row) => total + row.bytes, 0) + media.length > Math.min(128 * 1024 * 1024, inbox.maxTotalBytes)) {
+      if (mediaInboxOverQuota(inbox, files, media.length)) {
         return error(res, 413, "inbox_quota");
       }
       const usage = await quotaStats(inbox);
@@ -320,6 +831,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
   const maintainWorkspace = async (runtime) => {
     const inbox = byRoot.get(runtime.root);
     if (!inbox) return enforceQuotas(runtime);
+    pruneTransfers();
     if (inbox.busy) return;
     inbox.busy = true;
     try {
@@ -329,8 +841,8 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
       inbox.busy = false;
     }
   };
-  return { issueUploadTicket, maintainWorkspace, close: async () => {
-    tickets.clear();
+  return { issueUploadTicket, callWorkspaceTransfer, maintainWorkspace, close: async () => {
+    tickets.clear(); exports.clear(); transfers.clear();
     if (adminServer) await new Promise(resolve => adminServer.close(resolve));
   } };
 }
