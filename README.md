@@ -418,6 +418,109 @@ source to change. When a wrapped Typer CLI omits or misstates a command option,
 use `_help` to display its raw command help and fix that help in the upstream
 CLI repository rather than forwarding Gateway parameters as CLI flags.
 
+### One-use Workspace transfer (local and cross-Gateway)
+
+An agent that has independent scoped credentials for two CLI services hosted by
+the same or different Gateway processes can copy file contents server-side without
+downloading the file to its own machine. This is a copy, not a destructive move.
+It does not require a Gateway Client, a new listening port, pair codes, OAuth,
+a shared Workspace directory, or a new top-level MCP tool.
+
+Opt each CLI Workspace in with `workspace.allow_transfer: true` (Normal or
+Triple), use HTTP bearer-only `auth.operation_policies_file`, and keep their
+roots non-overlapping. Grant each principal only the operations it needs.
+Example policy entries (replace the placeholders with SHA-256 hashes of
+different strong bearer tokens):
+
+```json
+[
+  {
+    "name": "source-reader",
+    "sha256": "<source token SHA-256>",
+    "workspace": {"source": ["transfer_export", "transfer", "transfer_status"]}
+  },
+  {
+    "name": "target-writer",
+    "sha256": "<target token SHA-256>",
+    "workspace": {"target": ["transfer_import", "transfer_status", "read"]}
+  }
+]
+```
+
+Same-Gateway agent sequence (using each service's existing scoped credential):
+
+1. Source Workspace: `{ "subcommand": "transfer_export", "path": "output.png" }`
+   returns `exportId`, checksum, size, media type and expiry; no file bytes.
+2. Target Workspace: `{ "subcommand": "transfer_import", "exportId": "<id>" }`
+   returns a single-use `transferId` and `ticket`.
+3. Source Workspace: `{ "subcommand": "transfer", "exportId": "<id>",
+   "transferId": "<id>", "ticket": "<ticket>" }` copies into the target's
+   private `gateway-uploads/` directory and returns a target-relative file
+   path, checksums and transfer receipt.
+4. If the response was lost, use either authorized participant's
+   `{ "subcommand": "transfer_status", "transferId": "<id>" }` before
+   considering any new operation. Reusing the data ticket is rejected.
+
+Authorization is checked at preparation, acceptance, commit and final
+publication. Read or ordinary upload grants do **not** grant transfer.
+The source must remain unchanged; target import uses the existing
+`CLI2MCP_TRANSFER_MEDIA` allowlist (default PNG, optional WAV/MP4),
+media normalization, workspace quotas and atomic no-overwrite publication.
+Source and stored checksums are separate because existing upload
+normalization may change the bytes. Import never authorizes downstream CLI
+execution or publishing. Ticket validity is five minutes; in-process
+receipts are kept up to 24 hours (bounded to 4096 terminal transfers), subject
+to process restart; restart invalidates outstanding tickets. The transfer
+audit record does not include payload, filename, path or secrets.
+
+**Cross-Gateway (different processes/hosts):** configure each service's existing
+`PUBLIC_ENDPOINT` to its Gateway HTTPS origin and operator-owned
+`CLI2MCP_TRANSFER_PEERS` to a JSON array of the exact allowed peer origins
+(e.g. `["https://target.example"]` at A and `["https://source.example"]` at B).
+Only explicitly configured numeric loopback HTTP origins are allowed for local
+testing. No arbitrary agent-supplied URL, credentials, redirects or URL paths.
+This is an egress allowlist, not a permanent pair or permission grant.
+Gateway B pulls bytes from A, using the same existing listener and
+`/_cli2mcp/transfer/v1/export/<exportId>` route; if an existing reverse proxy
+proxies the transfer prefix, it needs no extra port or route. If it only
+proxies the older individual routes, add forwarding for this new route.
+No source or destination primary bearer token is forwarded.
+
+1. A: `transfer_export(path, destinationOrigin)` returns the opaque
+   `exportId`, `sourceOrigin` and short-lived `exportTicket`.
+   A requires its own current export and transfer grants.
+2. B: `transfer_import(exportId, sourceOrigin, exportTicket)` uses B's own
+   import grant and pulls the file directly from A across the network.
+   The source capability is consumed before sending; B validates byte count,
+   SHA-256, media type and destination quota and publishes atomically.
+3. If the response is lost, B calls `transfer_status(transferId=exportId)`.
+   Repeating the authorized import returns the original status/receipt, not
+   a duplicate copy. A consumed export cannot be downloaded a second time.
+   A failed transfer requires a fresh export, not an automatic retry.
+
+`workspace.transfer_types` optionally defines an independent, per-workspace
+direct-transfer allowlist. Default: the existing media allowlist. For example:
+
+```yaml
+workspace:
+  path: ./files
+  allow_transfer: true
+  transfer_types: [png, txt, md, csv, yaml, json]
+  max_file_bytes: 209715200
+  max_total_bytes: 536870912
+```
+
+The text artifact types (`txt`, `md`, `csv`, `tsv`, `yaml`, `yml`, `json`)
+are opt-in. They stream with bounded chunks, verify the exact source
+checksum, require valid UTF-8 and reject binary/control bytes. They are
+transferred as data; this is not a YAML/JSON semantic parser and does not
+grant recipe or script execution. Large text files use the configured
+workspace quotas (hard transfer cap 1 GiB). Existing PNG/WAV/MP4
+normalization still uses its original media-specific caps (8/8/16 MiB);
+this PR does not raise them or change legacy upload admission. Both sides
+must enable the relevant type. The existing Client pairing/upload and
+`/_cli2mcp/transfer/v1` routes remain available, unchanged for legacy clients.
+
 ### Managed workspace
 
 For a wrapped CLI in Triple (or legacy-compatible Normal), an explicitly

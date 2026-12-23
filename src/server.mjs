@@ -296,7 +296,8 @@ const perServiceCallers = {};
 /** @type {Record<string, ReturnType<typeof resolveWorkspaceConfig>>} workspace runtime per service, or null if not active */
 const perServiceWorkspace = {};
 const perServiceWorkspaceToolName = {};
-let issueWorkspaceUploadTicket; // HTTP-only; configured before accepting requests.
+let issueWorkspaceUploadTicket;
+let callWorkspaceTransfer; // HTTP-only; configured before accepting requests.
 
 function cliFailure(kind, message, details = {}) {
   return {
@@ -434,11 +435,13 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
   if (workspaceRuntime) {
     // Upload is for wrapped CLIs that consume Gateway-local files, not upstream MCP relays.
     workspaceRuntime.allowUpload &&= svc.adapter === "cli";
+    // Direct transfer is available only with the operation-level bearer ACL.
+    workspaceRuntime.allowTransfer &&= svc.adapter === "cli" && wantHttp && Boolean(operationPolicyFile);
     const cliNamespace = svc.adapter === "cli"
       ? svc.command.replace(/^.*\//, "").replace(/[^A-Za-z0-9_-]/g, "_")
       : serviceName;
     const workspaceToolName = `${cliNamespace}_workspace`;
-    const workspaceTool = workspaceToolSpec(workspaceToolName, workspaceRuntime.allowExtract, wantHttp && workspaceRuntime.allowUpload);
+    const workspaceTool = workspaceToolSpec(workspaceToolName, workspaceRuntime.allowExtract, wantHttp && workspaceRuntime.allowUpload, workspaceRuntime.allowTransfer);
     try {
       appendWorkspaceTool(perServiceTools[serviceName], workspaceTool, {
         toolMode: workspaceRuntime.toolMode,
@@ -489,7 +492,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
     // namespaced workspace tool, return our text instead of forwarding to an
     // underlying CLI command. Workspace operations run in the gateway.
     if (commandPath.length === 1 && commandPath[0] === perServiceWorkspaceToolName[dispatch.serviceName] && perServiceWorkspace[dispatch.serviceName]) {
-      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload) }] };
+      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload, perServiceWorkspace[dispatch.serviceName].allowTransfer) }] };
     }
     const argv = [...(svc.args || [])];
     if (commandPath.length > 0) argv.push(...commandPath);
@@ -519,7 +522,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       `Raw output from ${target}:`,
     ].join("\n");
     const workspaceSection = (commandPath.length === 0 && perServiceWorkspace[dispatch.serviceName])
-      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload)
+      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload, perServiceWorkspace[dispatch.serviceName].allowTransfer)
       : "";
     return { content: [{ type: "text", text: `${header}\n\n${text}${workspaceSection}` }] };
   }
@@ -614,8 +617,13 @@ function scopedToolView(policy, tool) {
     };
     if (!actions.includes("upload")) delete properties.mediaType;
     if (!actions.includes("extract")) delete properties.destination;
+    if (!actions.some(action => action.startsWith("transfer"))) {
+      delete properties.exportId; delete properties.transferId; delete properties.ticket;
+      delete properties.destinationOrigin; delete properties.sourceOrigin; delete properties.exportTicket;
+    }
     return {
-      ...tool, description: "Managed workspace. Enabled operations for this connection: " + actions.join(", "),
+      ...tool, description: "Managed workspace. Enabled operations for this connection: " + actions.join(", ") +
+        (actions.some(action => action.startsWith("transfer")) ? ". Local transfer: source transfer_export(path), destination transfer_import(exportId), then source transfer(exportId, transferId, ticket). Remote: source transfer_export(path,destinationOrigin), then destination transfer_import(exportId,sourceOrigin,exportTicket) pulls bytes. Query transfer_status instead of repeating uncertain writes." : ""),
       inputSchema: { ...schema, properties },
     };
   }
@@ -758,6 +766,17 @@ function createServer(policy) {
               `workspace tool dispatched for service "${dispatch.serviceName}" ` +
               `but workspace runtime is not active — server bug.`,
             );
+          }
+          if (["transfer_export", "transfer_import", "transfer", "transfer_status"].includes(callArgs.subcommand)) {
+            if (!policy || !runtime.allowTransfer || !callWorkspaceTransfer) {
+              return cliFailure("operation_not_allowed", "Workspace transfer requires explicit scoped authorization.");
+            }
+            try {
+              const result = await callWorkspaceTransfer(dispatch.serviceName, policy, callArgs);
+              return { content: [{ type: "text", text: JSON.stringify(result) }] };
+            } catch (err) {
+              return cliFailure("transfer_failed", err.message);
+            }
           }
           if (callArgs.subcommand === "upload") {
             if (!runtime.allowUpload || !issueWorkspaceUploadTicket) {
@@ -1182,16 +1201,20 @@ async function runHttp() {
   }
 
   const workspaceNames = process.env.CLI2MCP_TRANSFER_WORKSPACES;
-  if ((workspaceNames?.trim() || Object.values(perServiceWorkspace).some(runtime => runtime?.allowUpload)) && [env.MCP_PATH, healthPath].some(
+  if ((workspaceNames?.trim() || Object.values(perServiceWorkspace).some(runtime => runtime?.allowUpload || runtime?.allowTransfer)) && [env.MCP_PATH, healthPath].some(
     path => path === TRANSFER_PATH || path.startsWith(TRANSFER_PATH + "/")
   )) throw new Error("transfer route conflicts with an existing HTTP route");
   const transfer = await configureWorkspaceTransfer(app, perServiceWorkspace, {
     workspaceNames,
     socketPath: process.env.CLI2MCP_TRANSFER_SOCKET,
     mediaFormats: process.env.CLI2MCP_TRANSFER_MEDIA,
+    currentPolicy: operationPolicyFile ? sha => loadOperationPolicies(operationPolicyFile).get(sha) : undefined,
+    publicEndpoint: env.PUBLIC_ENDPOINT,
+    peerOrigins: process.env.CLI2MCP_TRANSFER_PEERS,
   });
 
   issueWorkspaceUploadTicket = transfer?.issueUploadTicket;
+  callWorkspaceTransfer = transfer?.callWorkspaceTransfer;
 
   // ----- 5.3 Routes -----
   // /health: minimal info for LB probes. toolNames are *internal* structure
