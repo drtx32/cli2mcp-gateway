@@ -13,7 +13,7 @@ import { canonicalizeWorkspacePng } from "../src/workspace-png.mjs";
 const sha = value => createHash("sha256").update(value).digest("hex");
 const tokenA = "direct-test-source", tokenB = "direct-test-target", tokenC = "direct-test-reader";
 const a = { name: "source", sha256: sha(tokenA), workspace: { source: ["transfer_export", "transfer", "transfer_status"] } };
-const b = { name: "target", sha256: sha(tokenB), workspace: { target: ["transfer_import", "transfer_status", "read"] } };
+const b = { name: "target", sha256: sha(tokenB), workspace: { target: ["transfer_import", "transfer_status", "read", "upload"] } };
 const c = { name: "reader", sha256: sha(tokenC), workspace: { source: ["read"], target: ["read"] } };
 const png = fixturePng();
 async function fixture(t, {maxFileBytes=1024, maxFiles=30, enabled=true, policies=true} = {}) {
@@ -137,7 +137,7 @@ async function crossFixture(t, generic=false) {
     const policy=join(dir,workspace+".json"), config=join(dir,workspace+".yaml");
     await writeFile(policy,JSON.stringify(rows),{mode:0o600});
     await writeFile(config,JSON.stringify({name:workspace,services:{[workspace]:{adapter:"cli",command:file,
-      tool_mode:"triple",workspace:{path:"./"+workspace,allow_transfer:true,max_file_bytes:generic?220*1024**2:1048576,...(generic?{transfer_types:["png","txt","yaml"],max_total_bytes:512*1024**2}:{})}}},
+      tool_mode:"triple",workspace:{path:"./"+workspace,allow_transfer:true,max_file_bytes:generic?220*1024**2:1048576,...(generic?{transfer_types:["png","txt","yaml"],max_total_bytes:512*1024**2,allow_upload:true}:{})}}},
       transport:{type:"http",host:"127.0.0.1",port,path:"/mcp"},auth:{mode:"bearer",operation_policies_file:policy},
       rate_limit:{rps:100,burst:100}}));
     const gateway=await startGateway({boxPath:config,port,env:{PUBLIC_ENDPOINT:origin,CLI2MCP_TRANSFER_PEERS:JSON.stringify([allowedOrigin])}});
@@ -238,6 +238,18 @@ test("opt-in generic text: 200 MiB exact streaming between separate Gateways, YA
         const fake=value(await source("transfer_export",{path:"fake.txt",destinationOrigin:f.dst.origin}));
         denied(await target("transfer_import",{exportId:fake.exportId,sourceOrigin:fake.sourceOrigin,exportTicket:fake.exportTicket}));
         assert.equal((await readdir(join(f.dir,"target","gateway-uploads"))).length,2);
+        // A 200 MiB TXT exceeds the old media-only 128 MiB cap, but it must
+        // not disable either new media transfer or existing one-use uploads.
+        const image=value(await source("transfer_export",{path:"image.png",destinationOrigin:f.dst.origin}));
+        const picture=value(await target("transfer_import",{exportId:image.exportId,sourceOrigin:image.sourceOrigin,exportTicket:image.exportTicket}));
+        assert.deepEqual(await readFile(join(f.dir,"target",picture.path)),canonicalizeWorkspacePng(png));
+        const upload=value(await target("upload",{mediaType:"png"}));
+        const legacy=await fetch(f.dst.origin+upload.path,{method:"POST",headers:{Authorization:"Bearer "+upload.token,"Content-Type":"application/octet-stream"},body:png});
+        assert.equal(legacy.status,201);
+        const stored=await legacy.json();
+        assert.deepEqual(await readFile(join(f.dir,"target",stored.path)),canonicalizeWorkspacePng(png));
+        assert.equal((await readdir(join(f.dir,"target","gateway-uploads"))).length,4);
+
       });
     });
   }finally{clearInterval(timer);}

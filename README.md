@@ -520,7 +520,7 @@ are opt-in. They stream with bounded chunks, verify the exact source
 checksum, require valid UTF-8 and reject binary/control bytes. They are
 transferred as data; this is not a YAML/JSON semantic parser and does not
 grant recipe or script execution. Large text files use the configured
-workspace quotas (hard transfer cap 1 GiB). Existing PNG/WAV/MP4
+workspace quotas (hard transfer cap 1 GiB). Text artifacts count toward the overall Workspace quota, not the legacy media-only inbox cap. Existing PNG/WAV/MP4
 normalization still uses its original media-specific caps (8/8/16 MiB);
 this PR does not raise them or change legacy upload admission. Both sides
 must enable the relevant type. The existing Client pairing/upload and

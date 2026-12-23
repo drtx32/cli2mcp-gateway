@@ -73,6 +73,15 @@ async function inventory(inbox, { pruneExpired = false, includePending = false }
   return rows;
 }
 
+// Generic text counts against the shared Workspace quota, not the legacy
+// media-only inbox cap. Unknown staging files remain conservatively charged
+// to the media cap until the existing maintenance sweep removes them.
+function mediaInboxOverQuota(inbox, files, additionalBytes, additionalFiles = 1) {
+  const media = files.filter(row => !TEXT_TYPES.has(row.mediaType));
+  return media.length + additionalFiles > Math.min(512, inbox.maxFiles) ||
+    media.reduce((sum, row) => sum + row.bytes, 0) + additionalBytes > Math.min(128 * 1024 * 1024, inbox.maxTotalBytes);
+}
+
 function error(res, status, code) { res.status(status).json({ error: code }); }
 function token(req) { return /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1]; }
 
@@ -231,8 +240,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     const usage = await quotaStats(inbox);
     if (usage.permissionErrors.length || usage.files + (staged ? 0 : 1) > inbox.maxFiles ||
         usage.totalBytes + (staged ? 0 : bytes) > inbox.maxTotalBytes ||
-        (!generic && (files.length + (staged ? 0 : 1) > Math.min(512, inbox.maxFiles) ||
-        files.reduce((n, f) => n + f.bytes, 0) + (staged ? 0 : bytes) > Math.min(128 * 1024 * 1024, inbox.maxTotalBytes)))) {
+        (!generic && mediaInboxOverQuota(inbox, files, staged ? 0 : bytes, staged ? 0 : 1))) {
       throw new Error("destination workspace quota exceeded or unavailable");
     }
   }
@@ -775,8 +783,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
         throw err;
       }
       if (media.length > limit) return error(res, 413, "file_too_large");
-      if (files.length >= Math.min(512, inbox.maxFiles) ||
-          files.reduce((total, row) => total + row.bytes, 0) + media.length > Math.min(128 * 1024 * 1024, inbox.maxTotalBytes)) {
+      if (mediaInboxOverQuota(inbox, files, media.length)) {
         return error(res, 413, "inbox_quota");
       }
       const usage = await quotaStats(inbox);
