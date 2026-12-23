@@ -481,7 +481,8 @@ Only explicitly configured numeric loopback HTTP origins are allowed for local
 testing. No arbitrary agent-supplied URL, credentials, redirects or URL paths.
 This is an egress allowlist, not a permanent pair or permission grant.
 Gateway B pulls bytes from A, using the same existing listener and
-`/_cli2mcp/transfer/v1/export/<exportId>` route; if an existing reverse proxy
+`/_cli2mcp/transfer/v1/export/<exportId>` route and mutually checked
+`/_cli2mcp/transfer/v1/import/authorize` backchannel; if an existing reverse proxy
 proxies the transfer prefix, it needs no extra port or route. If it only
 proxies the older individual routes, add forwarding for this new route.
 No source or destination primary bearer token is forwarded.
@@ -490,8 +491,12 @@ No source or destination primary bearer token is forwarded.
    `exportId`, `sourceOrigin` and short-lived `exportTicket`.
    A requires its own current export and transfer grants.
 2. B: `transfer_import(exportId, sourceOrigin, exportTicket)` uses B's own
-   import grant and pulls the file directly from A across the network.
-   The source capability is consumed before sending; B validates byte count,
+   import grant and generates a separate secret import proof, never returned
+   to the agent. Before A releases any bytes it calls B's configured Gateway
+   origin to confirm this proof against B's current grant and exact artifact
+   manifest. Only a verified one-time approval permits export. Merely stealing
+   A's export ticket and spoofing the destination header cannot release bytes.
+   B pulls directly from A across the network, validates byte count,
    SHA-256, media type and destination quota and publishes atomically.
 3. If the response is lost, B calls `transfer_status(transferId=exportId)`.
    Repeating the authorized import returns the original status/receipt, not

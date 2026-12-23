@@ -339,7 +339,10 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     if (inbox.busy || copying + preparing >= 4 || [...transfers.values()].filter(r => !r.receiptExpiresAt).length >= TICKET_LIMIT) {
       throw new Error("workspace busy");
     }
-    const row = { remote: true, origin, destination: workspace, actor,
+    // This private import proof is generated only after authenticating the
+    // destination principal. It never crosses the agent/MCP response boundary.
+    const importProof = "import_" + randomBytes(32).toString("base64url");
+    const row = { remote: true, origin, destination: workspace, actor, proofHash: sha256(importProof), proofState: "pending",
       ticketHash: sha256(args.exportTicket), state: "running", expiresAt: expires(), source: {} };
     transfers.set(id, row); inbox.busy = true; copying++;
     const temp = join(inbox.directory, "." + randomUUID() + ".tmp");
@@ -348,7 +351,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     const timer = setTimeout(() => abort.abort(), TICKET_TTL);
     try {
       response = await fetch(origin + TRANSFER_PATH + "/export/" + id, {
-        headers: { Authorization: "Bearer " + args.exportTicket, "X-Transfer-Destination": selfOrigin, "Accept-Encoding": "identity" },
+        headers: { Authorization: "Bearer " + args.exportTicket, "X-Transfer-Destination": selfOrigin, "X-Transfer-Import-Proof": importProof, "Accept-Encoding": "identity" },
         redirect: "error", signal: abort.signal,
       });
       if (response.status !== 200 || response.headers.get("content-encoding") ||
@@ -360,7 +363,10 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
       if (!inbox.transferAccepted.has(kind) || !Number.isSafeInteger(bytes) || bytes < 1 ||
           bytes > transferLimit(inbox, kind) || !/^[a-f0-9]{64}$/.test(hash ?? "") ||
           !/^[a-zA-Z0-9_-]{1,64}$/.test(sourceWorkspace ?? "")) throw new Error("remote export metadata invalid or disallowed");
-      row.source = { workspace: sourceWorkspace, kind, bytes, sha256: hash };
+      // The source must first have called our authenticated backchannel.
+      // A peer merely returning bytes cannot bypass destination approval.
+      if (row.proofState !== "accepted" || row.source.workspace !== sourceWorkspace || row.source.kind !== kind ||
+          row.source.bytes !== bytes || row.source.sha256 !== hash) throw new Error("remote export differs from jointly authorized manifest");
       if (TEXT_TYPES.has(kind)) {
         async function* authorizedChunks() {
           let lastCheck=0;
@@ -555,16 +561,55 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
 
   const router = express.Router();
   router.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+  // Destination backchannel: A can release bytes only after B confirms
+  // a live import grant bound to this export and its exact manifest. A stolen
+  // source bearer and a spoofed destination header do not mint this proof.
+  router.post("/import/authorize", express.json({ limit: "2kb", strict: true }), async (req, res) => {
+    const body = req.body, proof = token(req);
+    const keys = ["exportId", "sourceOrigin", "sourceWorkspace", "mediaType", "bytes", "sha256"];
+    if (!body || Array.isArray(body) || Object.keys(body).length !== keys.length ||
+        keys.some(k => !Object.hasOwn(body, k)) || !UPLOAD_ID.test(body.exportId ?? "") ||
+        !/^import_[A-Za-z0-9_-]{43}$/.test(proof ?? "")) return error(res, 401, "import_not_authorized");
+    const row = transfers.get(body.exportId);
+    if (!row?.remote || row.state !== "running" || row.proofState !== "pending" ||
+        row.expiresAt <= Date.now() || row.proofHash !== sha256(proof) || row.origin !== body.sourceOrigin) {
+      return error(res, 401, "import_not_authorized");
+    }
+    const { sourceWorkspace, mediaType: kind, bytes, sha256: hash } = body;
+    const inbox = selected.get(row.destination);
+    if (!inbox?.transferAccepted.has(kind) || !Number.isSafeInteger(bytes) || bytes < 1 ||
+        bytes > transferLimit(inbox, kind) || !/^[a-f0-9]{64}$/.test(hash ?? "") ||
+        typeof sourceWorkspace !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(sourceWorkspace)) {
+      return error(res, 403, "import_manifest_not_allowed");
+    }
+    row.proofState = "checking";
+    try {
+      requireGrant(row.actor,row.destination,"transfer_import");
+      await checkQuota(inbox,bytes,TEXT_TYPES.has(kind));
+      requireGrant(row.actor,row.destination,"transfer_import");
+      if (row.state !== "running" || row.expiresAt <= Date.now()) throw new Error("import expired");
+      row.source = { workspace: sourceWorkspace, kind, bytes, sha256: hash };
+      row.proofState = "accepted";
+      // Proof is one-use and never returned to an agent nor written to logs.
+      delete row.proofHash;
+      return res.status(204).end();
+    } catch {
+      row.proofState = "denied";
+      delete row.proofHash;
+      return error(res, 403, "import_not_authorized");
+    }
+  });
   router.get("/export/:id", async (req, res) => {
     if (req.method !== "GET") return error(res, 405, "method_not_allowed");
-    const row = exports.get(req.params.id), secret = token(req);
+    const row = exports.get(req.params.id), secret = token(req), proof = req.get("X-Transfer-Import-Proof");
     if (!row?.remote || row.used || row.busy || row.expiresAt <= Date.now() ||
         !/^export_[A-Za-z0-9_-]{43}$/.test(secret ?? "") || row.exportTicketHash !== sha256(secret) ||
-        req.get("X-Transfer-Destination") !== row.destinationOrigin) return error(res, 401, "export_not_authorized");
+        req.get("X-Transfer-Destination") !== row.destinationOrigin ||
+        !/^import_[A-Za-z0-9_-]{43}$/.test(proof ?? "")) return error(res, 401, "export_not_authorized");
     if (copying + preparing >= 4) return error(res, 429, "transfer_busy");
     try { requireGrant(row.actor, row.workspace, "transfer_export"); requireGrant(row.actor, row.workspace, "transfer"); }
     catch { return error(res, 401, "export_not_authorized"); }
-    row.used = true; row.busy = true; copying++;
+    row.busy = true; copying++;
     try {
       await withSource(selected.get(row.workspace), row.path, row.kind, async (fd, size, verify) => {
         const manifest = await sourceManifest(fd, size);
@@ -572,6 +617,20 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
         if (manifest.bytes !== row.bytes || manifest.sha256 !== row.sha256) throw new Error("export changed");
         requireGrant(row.actor,row.workspace,"transfer_export"); requireGrant(row.actor,row.workspace,"transfer");
         if (row.expiresAt <= Date.now()) throw new Error("export expired");
+        const approval = await fetch(row.destinationOrigin + TRANSFER_PATH + "/import/authorize", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + proof, "Content-Type": "application/json" },
+          body: JSON.stringify({ exportId:req.params.id, sourceOrigin:selfOrigin, sourceWorkspace:row.workspace,
+            mediaType:row.kind, bytes:row.bytes, sha256:row.sha256 }),
+          redirect: "error", signal: AbortSignal.timeout(5_000),
+        });
+        if (approval.status !== 204) { await approval.body?.cancel(); throw new Error("destination import approval not verified"); }
+        requireGrant(row.actor,row.workspace,"transfer_export"); requireGrant(row.actor,row.workspace,"transfer");
+        if (row.expiresAt <= Date.now()) throw new Error("export expired");
+        // Only now is there evidence of both grants. Consume synchronously
+        // before sending any bytes; rejection of a forged proof doesn't burn
+        // the legitimate export capability.
+        row.used = true;
         res.set({ "Content-Type":"application/octet-stream", "Content-Length":String(size),
           "X-Transfer-Media-Type":row.kind, "X-Transfer-Sha256":row.sha256, "X-Transfer-Workspace":row.workspace });
         // Descriptor-based bounded chunks, not whole-file/base64 transport.

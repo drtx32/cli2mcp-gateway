@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { mkdtemp, writeFile, readFile, readdir, symlink, rm, rename, open, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,6 +160,14 @@ test("separate Gateway processes transfer over original HTTP port: no client, bo
     assert.equal(wrong.status,401);
     const wrongTarget=await fetch(endpoint,{headers:{Authorization:"Bearer "+exp.exportTicket,"X-Transfer-Destination":"http://127.0.0.1:9"}});
     assert.equal(wrongTarget.status,401);
+    const stolen=await fetch(endpoint,{headers:{Authorization:"Bearer "+exp.exportTicket,"X-Transfer-Destination":f.dst.origin}});
+    assert.equal(stolen.status,401);
+    const forged=await fetch(endpoint,{headers:{Authorization:"Bearer "+exp.exportTicket,"X-Transfer-Destination":f.dst.origin,"X-Transfer-Import-Proof":"import_"+"a".repeat(43)}});
+    assert.equal(forged.status,409);
+    assert.equal((await readdir(join(f.dir,"target","gateway-uploads"))).length,0);
+    // The forged request cannot consume A's export. A real B-scoped grant
+    // can still create the backchannel proof and complete below.
+
     await session(f.dst,tokenC,"target",async reader=>denied(await reader("transfer_import",{exportId:exp.exportId,exportTicket:exp.exportTicket,sourceOrigin:exp.sourceOrigin})));
     await session(f.dst,tokenB,"target",async target=>{
       denied(await target("transfer_import",{exportId:exp.exportId,exportTicket:exp.exportTicket,sourceOrigin:f.src.origin+"/not-origin"}));
@@ -233,4 +242,29 @@ test("opt-in generic text: 200 MiB exact streaming between separate Gateways, YA
     });
   }finally{clearInterval(timer);}
   if(process.platform==="linux") t.diagnostic("200 MiB RSS peak above idle (MiB): source "+Math.round((peak[0]-before[0])/1024**2)+", target "+Math.round((peak[1]-before[1])/1024**2));
+});
+
+test("destination rejects an allowed peer that sends bytes without completing the dual-sided import proof",opts,async t=>{
+  const fake=createHttpServer((req,res)=>{
+    res.writeHead(200,{"Content-Type":"application/octet-stream","Content-Length":png.length,
+      "X-Transfer-Media-Type":"png","X-Transfer-Sha256":sha(png),"X-Transfer-Workspace":"source"});
+    res.end(png);
+  });
+  await new Promise(r=>fake.listen(0,"127.0.0.1",r));t.after(()=>new Promise(r=>fake.close(r)));
+  const origin="http://127.0.0.1:"+fake.address().port;
+  const dir=await mkdtemp(join(tmpdir(),"no-import-proof-"));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const socket=createServer();await new Promise(r=>socket.listen(0,"127.0.0.1",r));const port=socket.address().port;await new Promise(r=>socket.close(r));
+  const cfg=join(dir,"box.yaml"), policy=join(dir,"policies.json"), file=join(dir,"fixture");
+  await writeFile(file,"#!"+process.execPath+"\nconsole.log('Usage: fixture [options]');\n",{mode:0o700});
+  await writeFile(policy,JSON.stringify([b]),{mode:0o600});
+  await writeFile(cfg,JSON.stringify({name:"target",services:{target:{adapter:"cli",command:file,tool_mode:"triple",workspace:{path:"./target",allow_transfer:true}}},
+    transport:{type:"http",host:"127.0.0.1",port,path:"/mcp"},auth:{mode:"bearer",operation_policies_file:policy},rate_limit:{rps:100,burst:100}}));
+  const gateway=await startGateway({boxPath:cfg,port,env:{PUBLIC_ENDPOINT:"http://127.0.0.1:"+port,CLI2MCP_TRANSFER_PEERS:JSON.stringify([origin])}});
+  t.after(()=>gateway.stop());await gateway.waitReady();
+  await session({port},tokenB,"target",async target=>{
+    const exportId=randomUUID();
+    denied(await target("transfer_import",{exportId,sourceOrigin:origin,exportTicket:"export_"+"a".repeat(43)}));
+    assert.equal(value(await target("transfer_status",{transferId:exportId})).status,"failed");
+    assert.deepEqual(await readdir(join(dir,"target","gateway-uploads")),[]);
+  });
 });
