@@ -24,7 +24,7 @@ const TICKET_TTL = 5 * 60 * 1000;
 const TICKET_LIMIT = 256;
 const TTL = 24 * 60 * 60 * 1000;
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
-const UPLOAD = new RegExp("^" + UUID + "--(" + UUID + ")\\.(png|wav|mp4|txt|md|csv|tsv|yaml|yml|json)$");
+const UPLOAD = new RegExp("^" + UUID + "--(" + UUID + ")\\.(png|wav|mp4|pdf|txt|md|csv|tsv|yaml|yml|json)$");
 const UPLOAD_ID = new RegExp("^" + UUID + "$");
 const TEMP = new RegExp("^\\." + UUID + "\\.tmp$");
 const sameOrWithin = (root, child) => {
@@ -778,7 +778,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
       try { media = await normalizeMedia(kind, req.body, limit); }
       catch (err) {
         if (["png_dimensions", "file_too_large"].includes(err.code)) return error(res, 413, err.code);
-        if (["invalid_png", "unsupported_png", "invalid_wav", "invalid_mp4"].includes(err.code)) return error(res, 415, err.code);
+        if (["invalid_png", "unsupported_png", "invalid_wav", "invalid_mp4", "invalid_pdf"].includes(err.code)) return error(res, 415, err.code);
         if (err.code === "media_unavailable") return error(res, 503, err.code);
         throw err;
       }

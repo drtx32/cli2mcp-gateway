@@ -21,7 +21,11 @@ The response includes `url`, `path`, `token`, `workspace`, `mediaType`,
 The path is always `/_cli2mcp/transfer/v1/upload`; use the existing transfer
 prefix in the reverse proxy. Keep the token private, out of URLs and logs.
 By default only PNG is allowed. The existing `CLI2MCP_TRANSFER_MEDIA`
-per-workspace settings can enable the other supported media types. The gateway
+per-workspace settings can enable the other supported media types. A `pdf`
+staging is accepted when the workspace allows it: the file is stored byte for
+byte, so its checksum stays the one the client computed, and a file that does
+not start with `%PDF-` is refused with `invalid_pdf`. The PDF cap is 32 MiB,
+bounded further by `workspace.max_file_bytes`. The gateway
 must run as a non-root user. The current paired-client settings are unchanged.
 
 Example for an uploader whose runtime already provides `UPLOAD_TICKET`:

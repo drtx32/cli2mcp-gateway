@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { execa } from "execa";
 import { canonicalizeWorkspacePng } from "./workspace-png.mjs";
 
-export const MEDIA_LIMITS = Object.freeze({ png: 8 * 1024 ** 2, wav: 8 * 1024 ** 2, mp4: 16 * 1024 ** 2 });
+export const MEDIA_LIMITS = Object.freeze({ png: 8 * 1024 ** 2, wav: 8 * 1024 ** 2, mp4: 16 * 1024 ** 2, pdf: 32 * 1024 ** 2 });
 const writeError = (code) => { throw Object.assign(new Error(code), { code }); };
 const pcmFormats = new Set([8, 16, 24, 32]);
 
@@ -122,9 +122,17 @@ export async function canonicalizeMp4(input, limit) {
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
+function canonicalizePdf(input) {
+  // A PDF is stored byte for byte: the client hashes the file it uploads,
+  // so the inbox copy has to be the same bytes.
+  if (input.length < 5 || input.subarray(0, 5).toString("latin1") !== "%PDF-") writeError("invalid_pdf");
+  return input;
+}
+
 export function normalizeMedia(kind, input, limit) {
   if (kind === "png") return canonicalizeWorkspacePng(input);
   if (kind === "wav") return canonicalizeWav(input);
   if (kind === "mp4") return canonicalizeMp4(input, limit);
+  if (kind === "pdf") return canonicalizePdf(input);
   writeError("media_not_allowed");
 }

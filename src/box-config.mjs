@@ -156,7 +156,7 @@ const ServiceBase = z.object({
     allow_extract: z.boolean().optional(),
     allow_upload: z.boolean().optional(),
     allow_transfer: z.boolean().optional(),
-    transfer_types: z.array(z.enum(["png", "wav", "mp4", "txt", "md", "csv", "tsv", "yaml", "yml", "json"])).min(1).max(10).optional(),
+    transfer_types: z.array(z.enum(["png", "wav", "mp4", "pdf", "txt", "md", "csv", "tsv", "yaml", "yml", "json"])).min(1).max(10).optional(),
   }).optional(),
 });
 

@@ -905,7 +905,7 @@ export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = 
             (allowExtract ? " For extract, supply a relative archive path." : ""),
         },
         ...(allowExtract ? { destination: { type: "string", description: "extract only: new, relative destination directory." } } : {}),
-        ...(allowUpload ? { mediaType: { type: "string", enum: ["png", "wav", "mp4"], description: "upload only: file type; subject to this workspace’s allowlist." } } : {}),
+        ...(allowUpload ? { mediaType: { type: "string", enum: ["png", "wav", "mp4", "pdf"], description: "upload only: file type; subject to this workspace’s allowlist." } } : {}),
         ...(allowTransfer ? {
           exportId: { type: "string", description: "Transfer artifact reference returned by transfer_export." },
           transferId: { type: "string", description: "Transfer ID returned by transfer_import." },
