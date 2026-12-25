@@ -20,9 +20,47 @@ The response includes `url`, `path`, `token`, `workspace`, `mediaType`,
 `PUBLIC_ENDPOINT` with the externally reachable base URL if using a proxy.
 The path is always `/_cli2mcp/transfer/v1/upload`; use the existing transfer
 prefix in the reverse proxy. Keep the token private, out of URLs and logs.
-By default only PNG is allowed. The existing `CLI2MCP_TRANSFER_MEDIA`
-per-workspace settings can enable the other supported media types. The gateway
-must run as a non-root user. The current paired-client settings are unchanged.
+Which media types a workspace accepts is decided by that workspace alone — the
+Gateway keeps no global list of file formats:
+
+```yaml
+workspace:
+  path: ./workspace
+  allow_upload: true
+  media_types:
+    pdf:  { max_bytes: 33554432, validate: pdf }
+    docx: { max_bytes: 33554432 }
+    png:  { max_bytes: 8388608, validate: png }
+```
+
+* The keys are the accepted media types. The `mediaType` argument of the
+  workspace tool, the upload ticket and the upload route all follow this list;
+  every other type is refused.
+* `max_bytes` is the per-type size limit, never above `workspace.max_file_bytes`.
+  Without it the built-in default for the types the Gateway can validate applies
+  (PNG 8 MiB, WAV 8 MiB, MP4 16 MiB, PDF 32 MiB); for a type the Gateway does not
+  know, `workspace.max_file_bytes` applies.
+* `validate` selects the validation profile: `png`, `wav`, `mp4`, `pdf` or
+  `opaque`. Without one, the built-in default for the type applies — PNG, WAV
+  and MP4 keep their historical normalisation, PDF is checked by its magic bytes
+  — and every other type is `opaque`: the uploaded bytes are stored exactly as
+  they were sent, with no transcoding and no unpacking.
+* A workspace that declares no `media_types` keeps the historical behaviour: the
+  deprecated `CLI2MCP_TRANSFER_MEDIA` allowlist for that service, otherwise PNG
+  only. A box that declares `media_types` ignores that environment variable, so
+  a media type is never registered in two places.
+
+Supporting a new format is therefore a configuration change: declare the type
+in `media_types`. No Gateway source change is required.
+
+Every staged file is accompanied by a manifest (`<staged file>.meta`) that
+records the upload id, the upload date and the original file name the client
+sent, so a workspace that consumes the staged file can map it onto that
+original name with the original bytes. The manifest is Gateway bookkeeping: it
+never counts against the workspace quota and it expires together with the file
+it describes.
+
+The gateway must run as a non-root user. The current paired-client settings are unchanged.
 
 Example for an uploader whose runtime already provides `UPLOAD_TICKET`:
 

@@ -464,7 +464,7 @@ Same-Gateway agent sequence (using each service's existing scoped credential):
 Authorization is checked at preparation, acceptance, commit and final
 publication. Read or ordinary upload grants do **not** grant transfer.
 The source must remain unchanged; target import uses the existing
-`CLI2MCP_TRANSFER_MEDIA` allowlist (default PNG, optional WAV/MP4),
+workspace's own media types (declared per box in `workspace.media_types`),
 media normalization, workspace quotas and atomic no-overwrite publication.
 Source and stored checksums are separate because existing upload
 normalization may change the bytes. Import never authorizes downstream CLI
@@ -522,6 +522,7 @@ transferred as data; this is not a YAML/JSON semantic parser and does not
 grant recipe or script execution. Large text files use the configured
 workspace quotas (hard transfer cap 1 GiB). Text artifacts count toward the overall Workspace quota, not the legacy media-only inbox cap. Existing PNG/WAV/MP4
 normalization still uses its original media-specific caps (8/8/16 MiB);
+PDF staging is capped at 32 MiB and is stored byte for byte;
 this PR does not raise them or change legacy upload admission. Both sides
 must enable the relevant type. The existing Client pairing/upload and
 `/_cli2mcp/transfer/v1` routes remain available, unchanged for legacy clients.

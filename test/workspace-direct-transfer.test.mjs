@@ -248,7 +248,9 @@ test("opt-in generic text: 200 MiB exact streaming between separate Gateways, YA
         assert.equal(legacy.status,201);
         const stored=await legacy.json();
         assert.deepEqual(await readFile(join(f.dir,"target",stored.path)),canonicalizeWorkspacePng(png));
-        assert.equal((await readdir(join(f.dir,"target","gateway-uploads"))).length,4);
+        // Three transferred files plus the one-use upload; the upload also
+        // stores the manifest that keeps its original name, id and date.
+        assert.equal((await readdir(join(f.dir,"target","gateway-uploads"))).length,5);
 
       });
     });
