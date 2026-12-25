@@ -4,9 +4,40 @@ import { join } from "node:path";
 import { execa } from "execa";
 import { canonicalizeWorkspacePng } from "./workspace-png.mjs";
 
+// Default per-type size limits. These are FALLBACKS for the media types the
+// Gateway knows how to validate — they are not an admission list. A workspace
+// pins its own limit per type (`workspace.media_types.<type>.max_bytes`), and
+// a type the Gateway has never heard of is accepted as soon as the workspace
+// configures it, with the workspace's own `max_file_bytes` as the limit.
 export const MEDIA_LIMITS = Object.freeze({ png: 8 * 1024 ** 2, wav: 8 * 1024 ** 2, mp4: 16 * 1024 ** 2, pdf: 32 * 1024 ** 2 });
+// Built-in validation profiles. The default profile for a type the Gateway
+// knows is its matching one (so the historical PNG/WAV/MP4 behaviour is
+// preserved); every other type defaults to "opaque", i.e. the uploaded bytes
+// are stored unchanged — no re-encoding, no unpacking, no conversion.
+export const DEFAULT_MEDIA_VALIDATORS = Object.freeze({ png: "png", wav: "wav", mp4: "mp4", pdf: "pdf" });
+export const MEDIA_VALIDATORS = Object.freeze(["png", "wav", "mp4", "pdf", "opaque"]);
 const writeError = (code) => { throw Object.assign(new Error(code), { code }); };
 const pcmFormats = new Set([8, 16, 24, 32]);
+
+// The validation profile that applies to a media type: the workspace's own
+// choice when it made one, otherwise the built-in default for that type.
+// An unknown profile name is treated as "opaque" rather than an error, so a
+// box config can never widen what the Gateway is able to check.
+export function mediaValidatorFor(type, configured) {
+  const wanted = typeof configured === "string" && configured ? configured : DEFAULT_MEDIA_VALIDATORS[type];
+  return MEDIA_VALIDATORS.includes(wanted) ? wanted : "opaque";
+}
+
+// The size limit that applies to a media type: the workspace's own limit when
+// it pinned one, otherwise the built-in default for known types, otherwise the
+// workspace's `max_file_bytes`. Never above the workspace's own cap.
+export function mediaLimitFor(type, configured, workspaceMaxBytes) {
+  const own = Number.isFinite(configured) && configured > 0
+    ? configured
+    : (MEDIA_LIMITS[type] ?? workspaceMaxBytes);
+  return Math.min(own, workspaceMaxBytes);
+}
+
 
 export function canonicalizeWav(input) {
   const invalid = () => writeError("invalid_wav");
@@ -129,10 +160,23 @@ function canonicalizePdf(input) {
   return input;
 }
 
-export function normalizeMedia(kind, input, limit) {
-  if (kind === "png") return canonicalizeWorkspacePng(input);
-  if (kind === "wav") return canonicalizeWav(input);
-  if (kind === "mp4") return canonicalizeMp4(input, limit);
-  if (kind === "pdf") return canonicalizePdf(input);
-  writeError("media_not_allowed");
+// Normalize one uploaded artifact for the given media type.
+//
+// The validation profile decides what happens to the bytes:
+//   png / wav / mp4 — the historical canonicalizers (PNG is re-encoded, WAV is
+//                    normalised, MP4 is transcoded) — unchanged behaviour.
+//   pdf             — magic-byte check only; the bytes are stored as-is.
+//   opaque          — the bytes are stored exactly as they were uploaded.
+//                    No transcoding, no unpacking, no conversion.
+//
+// `validator` is the workspace's choice; when it is omitted the built-in
+// default for the type applies (so PNG/WAV/MP4 keep their historical
+// treatment and every other type is opaque).
+export function normalizeMedia(kind, input, limit, validator) {
+  const profile = mediaValidatorFor(kind, validator);
+  if (profile === "png") return canonicalizeWorkspacePng(input);
+  if (profile === "wav") return canonicalizeWav(input);
+  if (profile === "mp4") return canonicalizeMp4(input, limit);
+  if (profile === "pdf") return canonicalizePdf(input);
+  return input;
 }

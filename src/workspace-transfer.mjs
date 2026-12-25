@@ -2,31 +2,48 @@
 import express from "express";
 import { createServer, request } from "node:http";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, lstat, readdir, unlink, open, link, realpath, readFile } from "node:fs/promises";
+import { mkdir, lstat, readdir, unlink, open, link, realpath, readFile, writeFile, utimes } from "node:fs/promises";
 import { constants } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { isAbsolute, dirname, join, relative, sep, extname, basename } from "node:path";
-import { MEDIA_LIMITS, normalizeMedia } from "./workspace-media.mjs";
+import { mediaLimitFor, mediaValidatorFor, normalizeMedia } from "./workspace-media.mjs";
 import { enforceQuotas, quotaStats, canonicaliseInsideRoot } from "./workspace.mjs";
 import { allowsWorkspaceAction } from "./operation-policies.mjs";
 import { parseUploadName, validateUploadName, UPLOAD_NAME_HEADER } from "./workspace-upload-name.mjs";
 import { createWorkspacePairing } from "./workspace-pairing.mjs";
+import { MANIFEST_SUFFIX } from "./workspace-upload-manifest.mjs";
 
 export const TRANSFER_PATH = "/_cli2mcp/transfer/v1";
 const INBOX = "gateway-uploads";
-const MAX_FILE = Math.max(...Object.values(MEDIA_LIMITS));
 const TEXT_TYPES = new Set(["txt", "md", "csv", "tsv", "yaml", "yml", "json"]);
 const MAX_TEXT_BYTES = 1024 ** 3;
-const transferLimit = (runtime, kind) => Math.min(runtime.maxFileBytes, TEXT_TYPES.has(kind) ? MAX_TEXT_BYTES : MEDIA_LIMITS[kind]);
+// The size limit that applies to one media type inside a workspace: the
+// workspace's own per-type limit when it declared one, otherwise the built-in
+// default for the types the Gateway can validate, otherwise the workspace's
+// own `max_file_bytes`.
+const limitFor = (inbox, kind) => mediaLimitFor(kind, inbox.rules?.get(kind)?.maxBytes ?? null, inbox.maxFileBytes);
+const transferLimit = (inbox, kind) => {
+  const configured = inbox.rules?.get(kind)?.maxBytes ?? null;
+  if (Number.isFinite(configured) && configured > 0) return Math.min(configured, inbox.maxFileBytes);
+  if (TEXT_TYPES.has(kind)) return Math.min(inbox.maxFileBytes, MAX_TEXT_BYTES);
+  return limitFor(inbox, kind);
+};
 const sha256 = data => createHash("sha256").update(data).digest("hex");
 const TICKET_TTL = 5 * 60 * 1000;
 const TICKET_LIMIT = 256;
 const TTL = 24 * 60 * 60 * 1000;
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
-const UPLOAD = new RegExp("^" + UUID + "--(" + UUID + ")\\.(png|wav|mp4|pdf|txt|md|csv|tsv|yaml|yml|json)$");
 const UPLOAD_ID = new RegExp("^" + UUID + "$");
 const TEMP = new RegExp("^\\." + UUID + "\\.tmp$");
+const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// The accepted media types are declared per workspace, so the staging file
+// name pattern is built per workspace too. The Gateway keeps no global list
+// of formats: a workspace may accept a type the Gateway has never seen.
+const uploadPatternFor = (types) => new RegExp("^" + UUID + "--(" + UUID + ")\\.("
+  + [...types].map(escapeRe).join("|") + ")$");
+const metaPatternFor = (types) => new RegExp("^" + UUID + "--(" + UUID + ")\\." + "("
+  + [...types].map(escapeRe).join("|") + ")" + escapeRe(MANIFEST_SUFFIX) + "$");
 const sameOrWithin = (root, child) => {
   const r = relative(root, child);
   return r === "" || (r !== ".." && !r.startsWith(".." + sep) && !isAbsolute(r));
@@ -45,30 +62,87 @@ async function inboxFor(runtime) {
     uploadTTL: runtime.ttlSeconds > 0 ? Math.min(TTL, runtime.ttlSeconds * 1000) : TTL };
 }
 
+// The upload manifest that accompanies a staged file. It carries what the
+// bytes cannot: the file id, the upload date and the original file name the
+// client sent. A workspace that consumes the staged file (for example an
+// IMA inbox) needs those to map the temporary file onto its original name
+// with its original bytes.
+async function readUploadMeta(path) {
+  try {
+    const raw = await readFile(path, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch { return null; }
+}
+
 async function inventory(inbox, { pruneExpired = false, includePending = false } = {}) {
   const current = await lstat(inbox.directory);
   if (!current.isDirectory() || !privateOwner(current) || current.dev !== inbox.dev ||
       current.ino !== inbox.ino || await realpath(inbox.directory) !== inbox.directory) {
     throw new Error("transfer inbox has changed");
   }
-  const rows = [];
+  const now = Date.now();
+  const files = new Map();   // staged file name -> {fileId, mediaType, bytes, mtimeMs}
+  const manifests = new Map(); // file id -> manifest file name
+  const temps = new Map();   // in-flight staging file name -> {bytes, mtimeMs}
   for (const name of await readdir(inbox.directory)) {
-    if (!UPLOAD.test(name) && !TEMP.test(name)) continue;
+    const metaMatch = inbox.metaPattern.exec(name);
+    const match = metaMatch ? null : inbox.uploadPattern.exec(name);
+    if (!match && !metaMatch && !TEMP.test(name)) continue;
     const path = join(inbox.directory, name);
     let info;
     try { info = await lstat(path); }
     catch (error) { if (error.code === "ENOENT") continue; throw error; }
     if (!info.isFile() || !privateOwner(info)) continue;
-    const expiresAt = info.mtimeMs + inbox.uploadTTL;
-    if (expiresAt <= Date.now()) {
-      if (pruneExpired) {
-        try { await unlink(path); }
-        catch (error) { if (error.code !== "ENOENT") throw error; }
-      }
+    if (metaMatch) { manifests.set(metaMatch[2], name); continue; }
+    if (match) { files.set(name, { fileId: match[1], mediaType: match[2], bytes: info.size, mtimeMs: info.mtimeMs }); continue; }
+    if (TEMP.test(name)) temps.set(name, { bytes: info.size, mtimeMs: info.mtimeMs });
+  }
+  // A staged file expires with its age; its manifest goes with it, even when
+  // the manifest itself is younger.
+  const expired = new Set();
+  for (const [name, file] of files) {
+    if (file.mtimeMs + inbox.uploadTTL > now) continue;
+    expired.add(name);
+    const manifestName = manifests.get(file.fileId);
+    if (manifestName) { expired.add(manifestName); manifests.delete(file.fileId); }
+  }
+  // An in-flight staging file that never became a staged file is stale too.
+  for (const [name, temp] of temps) {
+    if (temp.mtimeMs + inbox.uploadTTL <= now) expired.add(name);
+  }
+  if (pruneExpired) {
+    for (const name of expired) {
+      try { await unlink(join(inbox.directory, name)); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+  }
+  const rows = [];
+  for (const [name, file] of files) {
+    if (expired.has(name)) {
       if (pruneExpired || !includePending) continue;
     }
-    const match = UPLOAD.exec(name);
-    if (match || includePending) rows.push({ name, fileId: match?.[1], mediaType: match?.[2], bytes: info.size, expiresAt });
+    rows.push({
+      name,
+      fileId: file.fileId,
+      mediaType: file.mediaType,
+      bytes: file.bytes,
+      expiresAt: file.mtimeMs + inbox.uploadTTL,
+    });
+  }
+  // In-flight staging files count towards the inbox quota while they exist.
+  if (includePending) {
+    for (const [name, temp] of temps) {
+      if (expired.has(name)) continue;
+      rows.push({ name, fileId: undefined, mediaType: undefined, bytes: temp.bytes, expiresAt: temp.mtimeMs + inbox.uploadTTL });
+    }
+  }
+  for (const row of rows) {
+    if (!row.fileId) continue;
+    const metaName = manifests.get(row.fileId);
+    if (!metaName) continue;
+    row.meta = await readUploadMeta(join(inbox.directory, metaName));
   }
   return rows;
 }
@@ -109,14 +183,31 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
         throw new Error("transfer requires non-overlapping workspace roots");
       }
     }
-    const accepted = Object.hasOwn(requested, name) ? requested[name] : ["png"];
-    if (!Array.isArray(accepted) || !accepted.length || accepted.some(kind => !Object.hasOwn(MEDIA_LIMITS, kind))) {
+    // The box's own declaration is the single source of truth for the media
+    // types this workspace accepts. The deprecated CLI2MCP_TRANSFER_MEDIA
+    // allowlist is consulted only for boxes that declare none, so a type is
+    // never registered twice.
+    const accepted = Array.isArray(runtime.uploadTypes) && runtime.uploadTypes.length
+      ? runtime.uploadTypes
+      : (Object.hasOwn(requested, name) ? requested[name] : ["png"]);
+    if (!Array.isArray(accepted) || !accepted.length ||
+        accepted.some(kind => typeof kind !== "string" || !/^[a-z0-9][a-z0-9_+-]{0,23}$/.test(kind))) {
       throw new Error("invalid transfer media types for workspace: " + name);
     }
     const transferTypes = runtime.transferTypes ?? accepted;
-    selected.set(name, { ...await inboxFor(runtime), accepted: new Set(accepted), transferAccepted: new Set(transferTypes) });
+    const rules = runtime.mediaTypes instanceof Map ? runtime.mediaTypes : new Map();
+    const inbox = { ...await inboxFor(runtime), accepted: new Set(accepted), transferAccepted: new Set(transferTypes), rules };
+    // The staging file name pattern follows the workspace's own type list.
+    inbox.uploadPattern = uploadPatternFor(inbox.accepted);
+    inbox.metaPattern = metaPatternFor(inbox.accepted);
+    selected.set(name, inbox);
   }
   if (!selected.size) throw new Error("no transfer workspace selected");
+  // Backstop for the raw body parser. The authoritative limit is the
+  // per-type one, enforced by the route handler before the body is read;
+  // this only keeps an oversized body from being buffered at all.
+  const rawLimit = Math.max(1, ...[...selected.values()].map((inbox) =>
+    Math.max(inbox.maxFileBytes, ...[...inbox.accepted].map((kind) => limitFor(inbox, kind)))));
   const pairing = createWorkspacePairing();
   const tickets = new Map();
   // Same-process direct transfer, phase one of #42. Both grants are scoped
@@ -249,9 +340,9 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     const id = randomUUID(), owner = randomUUID();
     const name = owner + "--" + id + "." + source.kind;
     const temp = join(inbox.directory, "." + id + ".tmp");
-    const limit = Math.min(MEDIA_LIMITS[source.kind], inbox.maxFileBytes);
+    const limit = limitFor(inbox, source.kind);
     if (raw.length !== source.bytes || sha256(raw) !== source.sha256) throw new Error("transfer source changed");
-    const normalized = await normalizeMedia(source.kind, raw, limit);
+    const normalized = await normalizeMedia(source.kind, raw, limit, mediaValidatorFor(source.kind, inbox.rules?.get(source.kind)?.validate ?? null));
     if (normalized.length > limit) throw new Error("destination file too large");
     await checkQuota(inbox, normalized.length);
     let staged = false;
@@ -550,7 +641,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     if (tickets.size >= TICKET_LIMIT) throw new Error("too many pending upload tickets");
     const secret = "upload_" + randomBytes(32).toString("base64url");
     const expiresAt = now + TICKET_TTL;
-    const maxBytes = Math.min(MEDIA_LIMITS[type], inbox.maxFileBytes);
+    const maxBytes = limitFor(inbox, type);
     tickets.set(sha256(secret), { workspace, kind: type, expiresAt, maxBytes });
     return { method: "POST", path: TRANSFER_PATH + "/upload", token: secret,
       workspace, mediaType: type, maxBytes, expiresAt };
@@ -708,7 +799,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
   });
   router.get("/workspaces", (req, res) => {
     const inbox = selected.get(req.transferClient.workspace);
-    const limits = Object.fromEntries([...inbox.accepted].map(kind => [kind, Math.min(MEDIA_LIMITS[kind], inbox.maxFileBytes)]));
+    const limits = Object.fromEntries([...inbox.accepted].map(kind => [kind, limitFor(inbox, kind)]));
     res.json({ workspaces: [req.transferClient.workspace], limits });
   });
   function scoped(req, res, next) {
@@ -735,7 +826,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     const bytes = Number(req.get("X-Upload-Bytes"));
     const hash = req.get("X-Upload-Sha256") ?? "";
     const id = req.get("X-Upload-Id") ?? "";
-    const limit = Math.min(MEDIA_LIMITS[ext], req.inbox.maxFileBytes);
+    const limit = limitFor(req.inbox, ext);
     if (!Number.isSafeInteger(bytes) || bytes < 1 || !/^[0-9a-f]{64}$/.test(hash) || !UPLOAD_ID.test(id)) {
       return error(res, 400, "upload_manifest_required");
     }
@@ -748,7 +839,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     req.transferWorkspace = req.params.workspace;
     req.uploadOwner = req.transferClient.clientId;
     next();
-  }, reserveBuffer, express.raw({ limit: MAX_FILE, inflate: false, type: "application/octet-stream" }), storeUpload);
+  }, reserveBuffer, express.raw({ limit: rawLimit, inflate: false, type: "application/octet-stream" }), storeUpload);
 
   function stillAuthorized(req) {
     return req.transferTicket ? req.transferTicket.record.expiresAt > Date.now() :
@@ -775,7 +866,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
         return error(res, 409, "upload_already_exists");
       }
       let media;
-      try { media = await normalizeMedia(kind, req.body, limit); }
+      try { media = await normalizeMedia(kind, req.body, limit, mediaValidatorFor(kind, inbox.rules?.get(kind)?.validate ?? null)); }
       catch (err) {
         if (["png_dimensions", "file_too_large"].includes(err.code)) return error(res, 413, err.code);
         if (["invalid_png", "unsupported_png", "invalid_wav", "invalid_mp4", "invalid_pdf"].includes(err.code)) return error(res, 415, err.code);
@@ -802,15 +893,40 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
       if (stagedBytes.length !== media.length || sha256(stagedBytes) !== outputHash) return error(res, 500, "storage_integrity");
       if (res.destroyed) return;
       if (!stillAuthorized(req)) return error(res, 401, req.transferTicket ? "upload_ticket_expired" : "pairing_required");
-      await link(tmp, join(inbox.directory, name)); // atomic publication; never overwrite
+      // The manifest carries what the bytes cannot: the file id, the upload
+      // date and the original file name the client sent. A workspace that
+      // consumes the staged file maps it onto that original name — with the
+      // original bytes — so the manifest has to survive the transfer.
+      const manifestPath = join(inbox.directory, name + MANIFEST_SUFFIX);
+      await writeFile(manifestPath, JSON.stringify({
+        fileId: id,
+        owner: req.uploadOwner,
+        mediaType: kind,
+        bytes: media.length,
+        sha256: outputHash,
+        originalFilename: manifest.originalFilename ?? null,
+        uploadedAt: new Date().toISOString(),
+      }) + "\n", { mode: 0o600, flag: "wx" });
+      let published = false;
+      try {
+        await link(tmp, join(inbox.directory, name)); // atomic publication; never overwrite
+        published = true;
+      } catch (error) {
+        await unlink(manifestPath).catch(() => {});
+        throw error;
+      }
       // Finish normal staging cleanup before telling MCP callers the file is ready.
       try { await unlink(tmp); staged = false; } catch { /* finally retries cleanup */ }
+      const publishedStat = await lstat(join(inbox.directory, name));
+      // The manifest ages with the staged file, so both expire together.
+      await utimes(manifestPath, publishedStat.atime, publishedStat.mtime);
       res.status(201).json({
         workspace: req.transferWorkspace, fileId: id, path: INBOX + "/" + name,
         mediaType: kind, bytes: media.length, sha256: outputHash,
         sourceBytes: req.body.length, sourceSha256: sourceHash,
         originalFilename: manifest.originalFilename,
-        expiresAt: (await lstat(join(inbox.directory, name))).mtimeMs + inbox.uploadTTL,
+        uploadedAt: publishedStat.mtime.toISOString(),
+        expiresAt: publishedStat.mtimeMs + inbox.uploadTTL,
       });
     } finally {
       if (staged) await unlink(tmp).catch(() => {});
@@ -828,6 +944,19 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
   const byRoot = new Map([...selected.values()].map(inbox => [inbox.root, inbox]));
   // Use the Gateway's periodic scheduler and the same lock as upload writes.
   // Expired files still count toward the physical quota until this sweep runs.
+  // A manifest whose staged file is gone — the workspace sweep removed the
+  // file — is stale bookkeeping and goes with it.
+  async function removeOrphanManifests(inbox) {
+    let names = [];
+    try { names = await readdir(inbox.directory); } catch { return; }
+    const staged = new Set(names.filter(name => inbox.uploadPattern.test(name)));
+    for (const name of names) {
+      if (!inbox.metaPattern.test(name)) continue;
+      if (staged.has(name.slice(0, -MANIFEST_SUFFIX.length))) continue;
+      try { await unlink(join(inbox.directory, name)); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+  }
   const maintainWorkspace = async (runtime) => {
     const inbox = byRoot.get(runtime.root);
     if (!inbox) return enforceQuotas(runtime);
@@ -837,6 +966,7 @@ export async function configureWorkspaceTransfer(app, runtimes, { workspaceNames
     try {
       await inventory(inbox, { pruneExpired: true });
       await enforceQuotas(runtime);
+      await removeOrphanManifests(inbox);
     } finally {
       inbox.busy = false;
     }

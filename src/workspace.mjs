@@ -49,6 +49,7 @@ import {
   isExtractStageName,
   pruneExtractedDirectories,
 } from "./workspace-extract.mjs";
+import { isUploadManifestName } from "./workspace-upload-manifest.mjs";
 
 const DEFAULT_MAX_TOTAL_BYTES = 1_073_741_824;   // 1 GiB
 const DEFAULT_MAX_FILE_BYTES = 33_554_432;       // 32 MiB
@@ -149,6 +150,11 @@ function buildRuntime(root, cfg, toolMode, rootStat) {
     allowUpload: cfg.allow_upload === true,
     allowTransfer: cfg.allow_transfer === true,
     transferTypes: cfg.transfer_types,
+    // Per-type admission rules declared by the box. The keys are the media
+    // types this workspace accepts; each value may pin a size limit and the
+    // validation profile applied to the bytes. `null` means the box did not
+    // declare any rule (the legacy behaviour applies).
+    mediaTypes: resolveMediaRules(cfg.media_types),
     maxTotalBytes: numOrPos(cfg.max_total_bytes, DEFAULT_MAX_TOTAL_BYTES),
     maxFileBytes: numOrPos(cfg.max_file_bytes, DEFAULT_MAX_FILE_BYTES),
     maxFiles: numOrPos(cfg.max_files, DEFAULT_MAX_FILES),
@@ -168,6 +174,71 @@ function buildRuntime(root, cfg, toolMode, rootStat) {
 
 function numOrPos(v, dflt) {
   return Number.isFinite(v) && v > 0 ? v : dflt;
+}
+
+// ----- media type rules -----
+
+/**
+ * Normalise the `workspace.media_types` declaration of a box.
+ *
+ * The map is the workspace's own admission list: every key is a media type
+ * this workspace accepts. The Gateway keeps no global list of formats — a box
+ * may declare a type the Gateway has never seen (it is then stored opaquely,
+ * byte for byte) and the only limits are the ones the box itself declares.
+ *
+ * @param {Record<string, {max_bytes?: number, validate?: string}> | undefined} cfg
+ * @returns {Map<string, {maxBytes: number|null, validate: string|null}>}
+ */
+export function resolveMediaRules(cfg) {
+  const rules = new Map();
+  if (!cfg || typeof cfg !== "object") return rules;
+  for (const [type, rule] of Object.entries(cfg)) {
+    if (!/^[a-z0-9][a-z0-9_+-]{0,23}$/.test(type)) continue;
+    rules.set(type, {
+      maxBytes: Number.isFinite(rule?.max_bytes) && rule.max_bytes > 0 ? rule.max_bytes : null,
+      validate: typeof rule?.validate === "string" && rule.validate ? rule.validate : null,
+    });
+  }
+  return rules;
+}
+
+/**
+ * The media types a workspace accepts for one-time uploads.
+ *
+ * The box's own `media_types` declaration wins. When a box declares none,
+ * the historical behaviour is preserved: the deprecated
+ * `CLI2MCP_TRANSFER_MEDIA` allowlist for this service, otherwise PNG only.
+ *
+ * @param {{mediaTypes?: Map<string, unknown>, serviceName?: string}} runtime
+ * @param {string | undefined} legacyMediaFormats
+ * @returns {string[]}
+ */
+export function resolveUploadTypes(runtime, legacyMediaFormats) {
+  const declared = runtime?.mediaTypes;
+  if (declared instanceof Map && declared.size) return [...declared.keys()].sort();
+  let legacy = {};
+  if (legacyMediaFormats) {
+    try { legacy = JSON.parse(legacyMediaFormats) ?? {}; } catch { legacy = {}; }
+  }
+  const list = Array.isArray(legacy[runtime?.serviceName]) ? legacy[runtime.serviceName] : ["png"];
+  const types = [...new Set(list.filter((type) => typeof type === "string" && /^[a-z0-9][a-z0-9_+-]{0,23}$/.test(type)))];
+  return types.length ? types : ["png"];
+}
+
+/**
+ * The media types a workspace may transfer (export / import). The box's own
+ * `transfer_types` list wins; without one the upload types are used.
+ *
+ * @param {{transferTypes?: string[] | undefined}} runtime
+ * @param {string[]} uploadTypes
+ * @returns {string[]}
+ */
+export function resolveTransferTypes(runtime, uploadTypes) {
+  const declared = runtime?.transferTypes;
+  if (Array.isArray(declared) && declared.length) {
+    return [...new Set(declared.filter((type) => typeof type === "string" && /^[a-z0-9][a-z0-9_+-]{0,23}$/.test(type)))];
+  }
+  return [...uploadTypes];
 }
 
 function numOrZero(v, dflt) {
@@ -356,6 +427,9 @@ export async function enforceQuotas(runtime, { now = Date.now(), readdirFn = rea
     for (const ent of ents) {
       const childRel = rel === "." ? ent.name : `${rel}${sep}${ent.name}`;
       const childAbs = `${abs}${sep}${ent.name}`;
+      // An upload manifest describes a staged upload; it is Gateway
+      // bookkeeping and never consumes the workspace budget.
+      if (isUploadManifestName(ent.name)) continue;
       // Extraction markers are bookkeeping files, not agent content: skip
       // their bytes but remember completed extraction directories for TTL
       // pruning.
@@ -605,6 +679,9 @@ export async function quotaStats(runtime, { readdirFn = readdir, lstatFn = lstat
       // count, and only the exact in-flight staging directory is skipped.
       // Every other stage-shaped entry is real workspace consumption.
       if (isExtractMarker(ent.name)) continue;
+      // An upload manifest describes a staged upload; it is Gateway
+      // bookkeeping and never consumes the workspace budget.
+      if (isUploadManifestName(ent.name)) continue;
       if (isExtractStageName(ent.name) && isActiveExtractStage(childAbs)) continue;
       // A vanished entry between readdir and lstat cannot consume quota
       // (the downstream CLI produced/rotated output mid-walk), so we skip
@@ -868,10 +945,14 @@ function looksLikeUtf8(bytes) {
  * one tool covers all four operations. Naming and description are designed
  * to match the existing `<cli>_help` / `<cli>_run` synthetic-tool style.
  */
-export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = false, allowTransfer = false) {
+export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = false, allowTransfer = false, uploadTypes = []) {
   if (typeof toolName !== "string" || !toolName.endsWith("_workspace")) {
     throw new Error("workspace tool name must use the <cli>_workspace namespace");
   }
+  // The media types are the ones this workspace accepts, straight from its
+  // own configuration — the Gateway has no global format list to publish.
+  const mediaTypes = [...new Set((Array.isArray(uploadTypes) ? uploadTypes : [])
+    .filter((type) => typeof type === "string" && /^[a-z0-9][a-z0-9_+-]{0,23}$/.test(type)))].sort();
   return {
     name: toolName,
     description:
@@ -905,7 +986,7 @@ export function workspaceToolSpec(toolName, allowExtract = false, allowUpload = 
             (allowExtract ? " For extract, supply a relative archive path." : ""),
         },
         ...(allowExtract ? { destination: { type: "string", description: "extract only: new, relative destination directory." } } : {}),
-        ...(allowUpload ? { mediaType: { type: "string", enum: ["png", "wav", "mp4", "pdf"], description: "upload only: file type; subject to this workspace’s allowlist." } } : {}),
+        ...(allowUpload ? { mediaType: { type: "string", enum: mediaTypes, description: "upload only: file type; must be one of the media types this workspace accepts." } } : {}),
         ...(allowTransfer ? {
           exportId: { type: "string", description: "Transfer artifact reference returned by transfer_export." },
           transferId: { type: "string", description: "Transfer ID returned by transfer_import." },
@@ -983,7 +1064,9 @@ export async function callWorkspace(runtime, args, deps = {}) {
  * Describes the four ops, the security model, and the agent workflow. Mirrors
  * the inline style of the gateway's other help output.
  */
-export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = false, allowUpload = false, allowTransfer = false) {
+export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = false, allowUpload = false, allowTransfer = false, uploadTypes = []) {
+  const mediaTypes = [...new Set((Array.isArray(uploadTypes) ? uploadTypes : [])
+    .filter((type) => typeof type === "string" && /^[a-z0-9][a-z0-9_+-]{0,23}$/.test(type)))].sort();
   return [
     "Managed workspace for this gateway service.",
     "",
@@ -1003,7 +1086,8 @@ export function workspaceHelpText(toolName = "<cli>_workspace", allowExtract = f
       `  ${toolName}(subcommand="extract", path, destination) → { path, files, bytes }`,
       "    Both paths are workspace-relative. Destination must not exist.",
     ] : []),
-    ...(allowUpload ? [`  ${toolName}(subcommand="upload", mediaType="png") → one-time HTTP POST ticket`] : []),
+    ...(allowUpload ? [`  ${toolName}(subcommand="upload", mediaType="${mediaTypes[0] ?? "png"}") → one-time HTTP POST ticket`,
+      `    mediaType must be one of: ${mediaTypes.join(", ") || "(none)"}`] : []),
     ...(allowTransfer ? ["  transfer_export(path) → exportId; transfer_import(exportId) → transferId and ticket", "  transfer(exportId, transferId, ticket) → target-owned receipt; transfer_status(transferId) → status", "  Cross-Gateway: transfer_export(path,destinationOrigin) then transfer_import(exportId,sourceOrigin,exportTicket) on target. Both grants and operator-configured origins are required."] : []),
     `  ${toolName}(subcommand="dir")                → { root: "<canonical absolute path>" }`,
     `  ${toolName}(subcommand="list", path?, recursive?) → { entries: [...], truncated, root }`,

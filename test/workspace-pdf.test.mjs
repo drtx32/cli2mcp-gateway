@@ -27,20 +27,21 @@ async function fixture(t) {
   const config = join(dir, "box.yaml");
   await writeFile(command, "#!" + process.execPath + "\nconsole.log('Usage: fixture [options]');\n");
   await chmod(command, 0o700);
+  // PDF is admitted by this workspace's own configuration — the Gateway has
+  // no built-in list of formats.
   await writeFile(config, `name: fixture
 services:
   first:
     adapter: cli
     command: "${command}"
     tool_mode: triple
-    workspace: {path: ./first, max_file_bytes: 4096, max_files: 3, allow_upload: true, transfer_types: [pdf]}
+    workspace: {path: ./first, max_file_bytes: 4096, max_files: 3, allow_upload: true, media_types: {pdf: {max_bytes: 4096, validate: pdf}}}
 transport: {type: http, host: 127.0.0.1, port: ${port}, path: /mcp}
 auth: {mode: bearer, token: ${token}}
 rate_limit: {rps: 100, burst: 100}
 `);
   const env = {
     CLI2MCP_TRANSFER_WORKSPACES: "first",
-    CLI2MCP_TRANSFER_MEDIA: JSON.stringify({ first: ["pdf"] }),
     CLI2MCP_TRANSFER_SOCKET: join(dir, "admin.sock"),
     CLI2MCP_CLIENT_HOME: join(dir, "client"),
     RATE_LIMIT_RPS: "100", RATE_LIMIT_BURST: "100",
@@ -57,7 +58,7 @@ test("a pdf can be staged through the one-use upload ticket", { skip: process.pl
   const issue = () => withSession(f.port, { token }, async ({ listTools, callTool }) => {
     const tool = (await listTools()).tools.find(candidate => candidate.name.endsWith("_workspace"));
     assert.ok(tool.inputSchema.properties.subcommand.enum.includes("upload"));
-    assert.deepEqual(tool.inputSchema.properties.mediaType.enum, ["png", "wav", "mp4", "pdf"]);
+    assert.deepEqual(tool.inputSchema.properties.mediaType.enum, ["pdf"]);
     const reply = await callTool(tool.name, { subcommand: "upload", mediaType: "pdf" });
     assert.ok(!reply.result?.isError, JSON.stringify(reply));
     return JSON.parse(reply.result.content[0].text);
@@ -85,10 +86,19 @@ test("a pdf can be staged through the one-use upload ticket", { skip: process.pl
   assert.deepEqual(await readFile(join(f.dir, "first", saved.path)), pdf);
   assert.equal((await lstat(join(f.dir, "first", saved.path))).mode & 0o777, 0o600);
 
-  // The staged pdf has to be visible to the inbox inventory.
+  // The staged pdf has to be visible to the inbox inventory, together with
+  // the manifest that keeps its original name, id and upload date.
   const names = await readdir(join(f.dir, "first", "gateway-uploads"));
-  assert.equal(names.length, 1);
-  assert.ok(names[0].endsWith(".pdf"));
+  assert.equal(names.length, 2);
+  assert.ok(names.some(name => name.endsWith(".pdf")));
+  const manifestName = names.find(name => name.endsWith(".meta"));
+  assert.ok(manifestName);
+  const manifest = JSON.parse(await readFile(join(f.dir, "first", "gateway-uploads", manifestName), "utf8"));
+  assert.equal(manifest.fileId, saved.fileId);
+  assert.equal(manifest.mediaType, "pdf");
+  assert.equal(manifest.originalFilename, "算力周报.pdf");
+  assert.equal(manifest.sha256, saved.sha256);
+  assert.ok(Date.parse(manifest.uploadedAt) > 0);
 
   const tooBigTicket = await issue();
   const tooBig = await (await send(tooBigTicket, Buffer.alloc(4097))).status;

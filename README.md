@@ -464,7 +464,7 @@ Same-Gateway agent sequence (using each service's existing scoped credential):
 Authorization is checked at preparation, acceptance, commit and final
 publication. Read or ordinary upload grants do **not** grant transfer.
 The source must remain unchanged; target import uses the existing
-`CLI2MCP_TRANSFER_MEDIA` allowlist (default PNG, optional WAV/MP4),
+workspace's own media types (declared per box in `workspace.media_types`),
 media normalization, workspace quotas and atomic no-overwrite publication.
 Source and stored checksums are separate because existing upload
 normalization may change the bytes. Import never authorizes downstream CLI

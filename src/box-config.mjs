@@ -18,6 +18,10 @@ import { resolveToolMode } from "./workspace.mjs";
 
 const ENV_VAR_RE = /\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}/g;
 
+// A media type name is a short lowercase token. The set of names is decided
+// per workspace (see `workspace.media_types`), never by the Gateway.
+const MediaTypeName = z.string().regex(/^[a-z0-9][a-z0-9_+-]{0,23}$/);
+
 // ---------- env_file loader (dotenv-style: KEY=VALUE, comments with #, blanks OK)
 function loadEnvFile(path) {
   if (!existsSync(path)) {
@@ -156,7 +160,18 @@ const ServiceBase = z.object({
     allow_extract: z.boolean().optional(),
     allow_upload: z.boolean().optional(),
     allow_transfer: z.boolean().optional(),
-    transfer_types: z.array(z.enum(["png", "wav", "mp4", "pdf", "txt", "md", "csv", "tsv", "yaml", "yml", "json"])).min(1).max(10).optional(),
+    // Media type names are free-form: the Gateway holds no global list of
+    // formats, so a box may declare a type the Gateway has never seen.
+    transfer_types: z.array(MediaTypeName).min(1).max(64).optional(),
+    // Per-type admission rules for this workspace. The keys are the media
+    // types the workspace accepts; each value may pin the size limit for that
+    // type and the validation profile applied to the bytes ("png" | "wav" |
+    // "mp4" | "pdf" | "opaque"). Without a profile the bytes are stored
+    // unchanged — no transcoding, no unpacking.
+    media_types: z.record(MediaTypeName, z.object({
+      max_bytes: z.number().int().positive().optional(),
+      validate: z.enum(["png", "wav", "mp4", "pdf", "opaque"]).optional(),
+    }).strict()).optional(),
   }).optional(),
 });
 

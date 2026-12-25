@@ -4,7 +4,6 @@ import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs
 import { basename, extname, join } from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline/promises";
-import { MEDIA_LIMITS } from "./workspace-media.mjs";
 import { UPLOAD_NAME_HEADER, validateUploadName } from "./workspace-upload-name.mjs";
 import { callTransferAdmin, TRANSFER_PATH } from "./workspace-transfer.mjs";
 
@@ -200,12 +199,14 @@ export async function runTransferCli(command, args) {
     }
     if (a === "push" && args.length === 4 && c) {
       const kind = extname(c).toLowerCase().slice(1);
-      if (!Object.hasOwn(MEDIA_LIMITS, kind)) throw new Error(messages.media_not_allowed);
+      // The workspace decides which media types it accepts; the gateway
+      // reports the per-type limit it enforces. The client holds no list of
+      // formats of its own.
       const { limits } = await call(url, "/workspaces", { token });
       if (!limits || !Object.hasOwn(limits, kind) || !Number.isSafeInteger(limits[kind]) || limits[kind] < 1) {
         throw new Error(messages.media_not_allowed);
       }
-      const body = await readUpload(c, Math.min(MEDIA_LIMITS[kind], limits[kind]));
+      const body = await readUpload(c, limits[kind]);
       const id = randomUUID();
       const digest = createHash("sha256").update(body).digest("hex");
       const name = basename(c);

@@ -38,11 +38,26 @@ stale socket after confirming no server owns it.
 
 ## Allowed media and integrity
 
-Default allowlist: PNG only. To opt scoped workspaces into other formats:
+Each workspace declares the media types it accepts. The Gateway holds no global
+list of formats, so a new format is a configuration change, not a source change:
 
-```sh
-export CLI2MCP_TRANSFER_MEDIA='{"wechat":["png","wav","mp4"]}'
+```yaml
+services:
+  wechat:
+    workspace:
+      path: ./workspace
+      allow_upload: true
+      allow_transfer: true
+      media_types:
+        png: { max_bytes: 8388608, validate: png }
+        wav: { max_bytes: 8388608, validate: wav }
+        mp4: { max_bytes: 16777216, validate: mp4 }
 ```
+
+A workspace that declares no `media_types` keeps the historical allowlist: the
+deprecated `CLI2MCP_TRANSFER_MEDIA` setting for that service, otherwise PNG only.
+A box that declares `media_types` ignores that environment variable, so a media
+type is never registered twice.
 
 | Format | Input/output cap | Validation before publication |
 | --- | ---: | --- |

@@ -46,6 +46,8 @@ import { toolCallInfo, withToolCallInfoLog } from "./tool-call-info-log.mjs";
 import {
   resolveWorkspaceConfig,
   resolveToolMode,
+  resolveUploadTypes,
+  resolveTransferTypes,
   workspaceToolSpec,
   appendWorkspaceTool,
   callWorkspace,
@@ -433,6 +435,11 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
     process.exit(1);
   }
   if (workspaceRuntime) {
+    // The media types this workspace accepts come from the box configuration
+    // (workspace.media_types), never from a Gateway-wide list.
+    workspaceRuntime.serviceName = serviceName;
+    workspaceRuntime.uploadTypes = resolveUploadTypes(workspaceRuntime, process.env.CLI2MCP_TRANSFER_MEDIA);
+    workspaceRuntime.transferTypes = resolveTransferTypes(workspaceRuntime, workspaceRuntime.uploadTypes);
     // Upload is for wrapped CLIs that consume Gateway-local files, not upstream MCP relays.
     workspaceRuntime.allowUpload &&= svc.adapter === "cli";
     // Direct transfer is available only with the operation-level bearer ACL.
@@ -441,7 +448,7 @@ for (const [serviceName, configuredSvc] of Object.entries(box.config.services)) 
       ? svc.command.replace(/^.*\//, "").replace(/[^A-Za-z0-9_-]/g, "_")
       : serviceName;
     const workspaceToolName = `${cliNamespace}_workspace`;
-    const workspaceTool = workspaceToolSpec(workspaceToolName, workspaceRuntime.allowExtract, wantHttp && workspaceRuntime.allowUpload, workspaceRuntime.allowTransfer);
+    const workspaceTool = workspaceToolSpec(workspaceToolName, workspaceRuntime.allowExtract, wantHttp && workspaceRuntime.allowUpload, workspaceRuntime.allowTransfer, workspaceRuntime.uploadTypes);
     try {
       appendWorkspaceTool(perServiceTools[serviceName], workspaceTool, {
         toolMode: workspaceRuntime.toolMode,
@@ -492,7 +499,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
     // namespaced workspace tool, return our text instead of forwarding to an
     // underlying CLI command. Workspace operations run in the gateway.
     if (commandPath.length === 1 && commandPath[0] === perServiceWorkspaceToolName[dispatch.serviceName] && perServiceWorkspace[dispatch.serviceName]) {
-      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload, perServiceWorkspace[dispatch.serviceName].allowTransfer) }] };
+      return { content: [{ type: "text", text: workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload, perServiceWorkspace[dispatch.serviceName].allowTransfer, perServiceWorkspace[dispatch.serviceName].uploadTypes) }] };
     }
     const argv = [...(svc.args || [])];
     if (commandPath.length > 0) argv.push(...commandPath);
@@ -522,7 +529,7 @@ async function dispatchSyntheticCall(tool, dispatch, callArgs, ctxEnv) {
       `Raw output from ${target}:`,
     ].join("\n");
     const workspaceSection = (commandPath.length === 0 && perServiceWorkspace[dispatch.serviceName])
-      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload, perServiceWorkspace[dispatch.serviceName].allowTransfer)
+      ? "\n\n---\n\n" + workspaceHelpText(perServiceWorkspaceToolName[dispatch.serviceName], perServiceWorkspace[dispatch.serviceName].allowExtract, wantHttp && perServiceWorkspace[dispatch.serviceName].allowUpload, perServiceWorkspace[dispatch.serviceName].allowTransfer, perServiceWorkspace[dispatch.serviceName].uploadTypes)
       : "";
     return { content: [{ type: "text", text: `${header}\n\n${text}${workspaceSection}` }] };
   }
@@ -717,6 +724,25 @@ function createServer(policy) {
         const serviceTimeout = svc.timeout_ms || env.CLI_TIMEOUT_MS;
         const serviceMaxBytes = svc.max_output_bytes || env.CLI_MAX_OUTPUT_BYTES;
         const serviceEnv = buildServiceEnv(process.env, svc.env || {});
+        // A CLI that consumes staged workspace files needs the very same rules
+        // the Gateway enforces. They are derived from the box configuration,
+        // so a media type is still declared in exactly one place.
+        const workspaceRuntime = perServiceWorkspace[dispatch.serviceName];
+        if (workspaceRuntime && workspaceRuntime.allowUpload && workspaceRuntime.uploadTypes?.length) {
+          const limits = {};
+          const validators = {};
+          for (const type of workspaceRuntime.uploadTypes) {
+            const rule = workspaceRuntime.mediaTypes?.get?.(type);
+            limits[type] = rule?.maxBytes ?? null;
+            validators[type] = rule?.validate ?? null;
+          }
+          serviceEnv.CLI2MCP_WORKSPACE_MEDIA = JSON.stringify({
+            workspace: workspaceRuntime.root,
+            types: workspaceRuntime.uploadTypes,
+            limits,
+            validators,
+          });
+        }
         let scopedArgv;
         if (policy) {
           const kind = tool.dispatch?.kind;
