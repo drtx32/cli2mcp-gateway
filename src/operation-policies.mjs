@@ -7,12 +7,17 @@ const word = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
 const flag = z.string().regex(/^--?[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
 const key = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,127}$/);
 const clean = (value) => typeof value === "string" && value.length > 0 && !value.startsWith("-") && !/[\u0000-\u001f\u007f]/u.test(value);
+// A multi-line string: tabs, line breaks and carriage returns are content the
+// caller composed, so they are allowed. Every other control character stays
+// rejected, and the value still must not look like a command line option.
+const cleanText = (value) => typeof value === "string" && value.length > 0 && !value.startsWith("-") && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value);
 const rolesField = { flag, required: z.boolean().optional() };
 const argSpec = z.discriminatedUnion("type", [
   z.object({ ...rolesField, type: z.literal("boolean") }).strict(),
   z.object({ ...rolesField, type: z.literal("enum"), values: z.array(z.string().max(1024).refine(clean)).min(1).max(64) }).strict(),
   z.object({ ...rolesField, type: z.literal("integer"), min: z.number().int().nonnegative(), max: z.number().int().nonnegative() }).strict(),
   z.object({ ...rolesField, type: z.literal("string"), max_length: z.number().int().min(1).max(8192) }).strict(),
+  z.object({ ...rolesField, type: z.literal("text"), max_length: z.number().int().min(1).max(65536) }).strict(),
 ]);
 const operation = z.object({
   path: z.array(word).min(1).max(64),
@@ -123,7 +128,8 @@ export function checkedCliArgs(op, value = {}) {
       continue;
     }
     if ((spec.type === "enum" && typeof input === "string" && spec.values.includes(input)) ||
-        (spec.type === "string" && clean(input) && input.length <= spec.max_length)) {
+        (spec.type === "string" && clean(input) && input.length <= spec.max_length) ||
+        (spec.type === "text" && cleanText(input) && input.length <= spec.max_length)) {
       argv.push(spec.flag, input);
       continue;
     }
@@ -134,10 +140,10 @@ export function checkedCliArgs(op, value = {}) {
 
 export function cliOptionSchema(op) {
   const properties = Object.fromEntries(Object.entries(op.args).map(([name, spec]) => [name, {
-    type: spec.type === "enum" ? "string" : spec.type,
+    type: spec.type === "enum" || spec.type === "text" ? "string" : spec.type,
     ...(spec.type === "enum" ? { enum: spec.values } : {}),
     ...(spec.type === "integer" ? { minimum: spec.min, maximum: spec.max } : {}),
-    ...(spec.type === "string" ? { minLength: 1, maxLength: spec.max_length, pattern: "^[^-]" } : {}),
+    ...(spec.type === "string" || spec.type === "text" ? { minLength: 1, maxLength: spec.max_length, pattern: "^[^-]" } : {}),
   }]));
   return {
     type: "object", properties, additionalProperties: false,

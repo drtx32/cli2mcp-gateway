@@ -64,8 +64,11 @@ operations are not exposed or executable for that credential.
 
 Option definitions are user-facing keys mapped to flags chosen by the operator.
 Supported types are `boolean` (a switch when true), `enum`, bounded nonnegative
-`integer`, or bounded `string` (`max_length`). Use `required: true` when the
-option must be present. Scoped calls do not accept arbitrary argv, positional
+`integer`, bounded `string` (`max_length`), or bounded `text` (`max_length`) for
+content the caller composes, such as a YAML document. A `text` value may span
+lines: tab, newline and carriage return are content, and every other control
+character stays rejected, as does a value that starts with `-`. Use
+`required: true` when the option must be present. Scoped calls do not accept arbitrary argv, positional
 values or stdin. Only declare options whose effects are permitted for the role;
 do not declare credential selectors or arbitrary path/command arguments as
 free-form string options. Configure real executable command paths, not grouping
