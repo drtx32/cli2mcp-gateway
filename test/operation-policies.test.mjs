@@ -26,6 +26,23 @@ test("policy CLI compiler builds approved named options and rejects invalid valu
   assert.throws(() => checkedCliArgs(operation, { format: "json", name: "unknown" }), /authorized named options/);
 });
 
+test("policy text options accept multi-line content and keep the control character limits", () => {
+  const textOperation = { path: ["config", "put"], args: {
+    yaml: { flag: "--yaml", type: "text", max_length: 8192, required: true },
+    label: { flag: "--label", type: "string", max_length: 64 },
+  } };
+  const document = "version: 1\nrequest:\n  url: https://example.com/\n";
+  assert.deepEqual(checkedCliArgs(textOperation, { yaml: document }), ["--yaml", document]);
+  assert.deepEqual(checkedCliArgs(textOperation, { yaml: document, label: "plain" }), ["--yaml", document, "--label", "plain"]);
+  // A text option still rejects the control characters a string option rejects.
+  assert.throws(() => checkedCliArgs(textOperation, { yaml: "a\u0000b" }), /invalid value/);
+  // A string option keeps rejecting every line break.
+  assert.throws(() => checkedCliArgs(textOperation, { yaml: document, label: "two\nlines" }), /invalid value/);
+  // The size bound and the option-looking prefix still apply.
+  assert.throws(() => checkedCliArgs(textOperation, { yaml: document.repeat(200) }), /invalid value/);
+  assert.throws(() => checkedCliArgs(textOperation, { yaml: "- item\n- item" }), /invalid value/);
+});
+
 test("policy rejects invalid file permissions, duplicate identities and private legacy YAML", { skip: process.platform === "win32" }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "operation-policy-validation-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
